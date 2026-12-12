@@ -8,6 +8,8 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 40
     steps:
+      - uses: actions/checkout@v4
+
       - name: write sources
         run: |
           mkdir -p $(dirname App/RiderAttributes.swift)
