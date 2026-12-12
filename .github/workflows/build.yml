@@ -255,375 +255,11 @@ jobs:
               }
           }
           SWIFT_C
-          mkdir -p $(dirname App/PiPFloating.swift)
-          cat > App/PiPFloating.swift <<'SWIFT_D'
-          //
-          //  PiPFloating.swift
-          //  画中画悬浮窗：小窗浮在任意 App 之上，实时显示应收入
-          //
-
-          import Foundation
-          import SwiftUI
-          import AVFoundation
-          import AVKit
-          import UIKit
-
-          // MARK: - 计价（与 LiveActivityManager 同一口径）
-
-          enum RiderMath {
-
-              static func hourFactor(_ date: Date) -> Double {
-                  let c = Calendar.current
-                  let h = Double(c.component(.hour, from: date)) + Double(c.component(.minute, from: date)) / 60.0
-                  switch h {
-                  case 7..<9:      return 1.35
-                  case 11..<13.5:  return 1.40
-                  case 17..<20:    return 1.45
-                  case 20..<22:    return 1.20
-                  case 22..<24, 0..<6: return 0.90
-                  case 13.5..<17:  return 0.90
-                  default:         return 1.00
-                  }
-              }
-
-              static func phaseName(_ date: Date) -> String {
-                  let c = Calendar.current
-                  let h = Double(c.component(.hour, from: date)) + Double(c.component(.minute, from: date)) / 60.0
-                  switch h {
-                  case 7..<9:      return "早高峰"
-                  case 11..<13.5:  return "午高峰"
-                  case 17..<20:    return "晚高峰"
-                  case 20..<22:    return "夜高峰"
-                  case 22..<24, 0..<6: return "深夜"
-                  case 13.5..<17:  return "下午低谷"
-                  default:         return "平峰"
-                  }
-              }
-
-              static func earned(from start: Date, to end: Date,
-                                 basePrice: Double, ordersPerHour: Double) -> Double {
-                  guard end > start else { return 0 }
-                  var sum = 0.0
-                  var t = start
-                  while t < end {
-                      let next = min(t.addingTimeInterval(60), end)
-                      let rate = basePrice * ordersPerHour * hourFactor(t)
-                      sum += rate * next.timeIntervalSince(t) / 3600
-                      t = next
-                  }
-                  return sum
-              }
-          }
-
-          // MARK: - 逐帧渲染
-
-          final class MoneyFrameRenderer {
-
-              let width = 640
-              let height = 360
-
-              private var pool: CVPixelBufferPool?
-              private var formatDescription: CMVideoFormatDescription?
-
-              init?() {
-                  let bufferAttrs: [String: Any] = [
-                      kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
-                      kCVPixelBufferWidthKey as String: width,
-                      kCVPixelBufferHeightKey as String: height,
-                      kCVPixelBufferCGImageCompatibilityKey as String: true,
-                      kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
-                      kCVPixelBufferIOSurfacePropertiesKey as String: [:] as CFDictionary
-                  ]
-                  let poolAttrs: [String: Any] = [
-                      kCVPixelBufferPoolMinimumBufferCountKey as String: 4
-                  ]
-                  var p: CVPixelBufferPool?
-                  let status = CVPixelBufferPoolCreate(kCFAllocatorDefault,
-                                                       poolAttrs as CFDictionary,
-                                                       bufferAttrs as CFDictionary,
-                                                       &p)
-                  guard status == kCVReturnSuccess, let created = p else { return nil }
-                  pool = created
-              }
-
-              func makeSample(amount: Double, elapsed: Int, orders: Int,
-                              phase: String, target: Double) -> CMSampleBuffer? {
-
-                  guard let pool else { return nil }
-                  var out: CVPixelBuffer?
-                  guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &out) == kCVReturnSuccess,
-                        let pixelBuffer = out else { return nil }
-
-                  CVPixelBufferLockBaseAddress(pixelBuffer, [])
-                  if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
-                      let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-                      let bitmapInfo = CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-                      if let ctx = CGContext(data: base,
-                                             width: width,
-                                             height: height,
-                                             bitsPerComponent: 8,
-                                             bytesPerRow: bytesPerRow,
-                                             space: CGColorSpaceCreateDeviceRGB(),
-                                             bitmapInfo: bitmapInfo) {
-                          draw(ctx, amount: amount, elapsed: elapsed, orders: orders,
-                               phase: phase, target: target)
-                      }
-                  }
-                  CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
-
-                  if formatDescription == nil {
-                      CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
-                                                                   imageBuffer: pixelBuffer,
-                                                                   formatDescriptionOut: &formatDescription)
-                  }
-                  guard let fmt = formatDescription else { return nil }
-
-                  var timing = CMSampleTimingInfo(
-                      duration: CMTime(value: 1, timescale: 1),
-                      presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
-                      decodeTimeStamp: .invalid
-                  )
-                  var sample: CMSampleBuffer?
-                  let status = CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault,
-                                                                        imageBuffer: pixelBuffer,
-                                                                        formatDescription: fmt,
-                                                                        sampleTiming: &timing,
-                                                                        sampleBufferOut: &sample)
-                  guard status == noErr, let result = sample else { return nil }
-
-                  if let attachments = CMSampleBufferGetSampleAttachmentsArray(result, createIfNecessary: true),
-                     CFArrayGetCount(attachments) > 0 {
-                      let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-                      CFDictionarySetValue(dict,
-                                           Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                                           Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
-                  }
-                  return result
-              }
-
-              // MARK: 画一帧
-
-              private func draw(_ ctx: CGContext, amount: Double, elapsed: Int,
-                                orders: Int, phase: String, target: Double) {
-
-                  let W = CGFloat(width)
-                  let H = CGFloat(height)
-
-                  ctx.setFillColor(UIColor(red: 0.07, green: 0.07, blue: 0.09, alpha: 1).cgColor)
-                  ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
-
-                  ctx.translateBy(x: 0, y: H)
-                  ctx.scaleBy(x: 1, y: -1)
-                  UIGraphicsPushContext(ctx)
-                  defer { UIGraphicsPopContext() }
-
-                  let orange = UIColor(red: 1.0, green: 0.58, blue: 0.12, alpha: 1)
-                  let grey = UIColor(white: 0.62, alpha: 1)
-
-                  // 金额
-                  let money = String(format: "¥ %.2f", amount)
-                  let moneyAttr: [NSAttributedString.Key: Any] = [
-                      .font: UIFont.monospacedDigitSystemFont(ofSize: 104, weight: .bold),
-                      .foregroundColor: orange
-                  ]
-                  (money as NSString).draw(at: CGPoint(x: 34, y: 44), withAttributes: moneyAttr)
-
-                  // 在线时长
-                  let h = elapsed / 3600, m = (elapsed % 3600) / 60, s = elapsed % 60
-                  let timeText = String(format: "%d:%02d:%02d", h, m, s)
-                  let subAttr: [NSAttributedString.Key: Any] = [
-                      .font: UIFont.monospacedDigitSystemFont(ofSize: 40, weight: .medium),
-                      .foregroundColor: UIColor.white.withAlphaComponent(0.92)
-                  ]
-                  (timeText as NSString).draw(at: CGPoint(x: 38, y: 176), withAttributes: subAttr)
-
-                  // 单量 + 时段
-                  let info = "\(orders) 单 · \(phase)"
-                  let infoAttr: [NSAttributedString.Key: Any] = [
-                      .font: UIFont.systemFont(ofSize: 30, weight: .medium),
-                      .foregroundColor: grey
-                  ]
-                  (info as NSString).draw(at: CGPoint(x: 38, y: 232), withAttributes: infoAttr)
-
-                  // 目标进度
-                  let ratio = target > 0 ? min(max(amount / target, 0), 1) : 0
-                  let barRect = CGRect(x: 38, y: 288, width: W - 76, height: 12)
-                  ctx.setFillColor(UIColor(white: 1, alpha: 0.14).cgColor)
-                  ctx.fill(barRect)
-                  ctx.setFillColor(orange.cgColor)
-                  ctx.fill(CGRect(x: barRect.minX, y: barRect.minY,
-                                  width: barRect.width * CGFloat(ratio), height: barRect.height))
-
-                  let pct = String(format: "目标 %d%%", Int(ratio * 100))
-                  let pctAttr: [NSAttributedString.Key: Any] = [
-                      .font: UIFont.systemFont(ofSize: 24, weight: .semibold),
-                      .foregroundColor: grey
-                  ]
-                  (pct as NSString).draw(at: CGPoint(x: 38, y: 308), withAttributes: pctAttr)
-              }
-          }
-
-          // MARK: - 画中画控制器
-
-          @MainActor
-          final class PiPFloatingController: NSObject, ObservableObject {
-
-              @Published private(set) var isRunning = false
-              @Published var lastError: String?
-              @Published private(set) var debug: String = ""
-
-              private var displayLayer: AVSampleBufferDisplayLayer?
-              private var pipController: AVPictureInPictureController?
-              private var renderer: MoneyFrameRenderer?
-              private var timer: Timer?
-              private weak var hostView: UIView?
-
-              private var startDate = Date()
-              private var basePrice = 2.5
-              private var ordersPerHour = 6.0
-              private var targetIncome = 180.0
-
-              /// 必须调用一次，给悬浮窗一个宿主视图
-              func attach(to view: UIView) {
-                  hostView = view
-              }
-
-              func start(basePrice: Double, ordersPerHour: Double, targetIncome: Double) {
-                  guard AVPictureInPictureController.isPictureInPictureSupported() else {
-                      lastError = "这台设备不支持画中画"
-                      return
-                  }
-
-                  self.basePrice = basePrice
-                  self.ordersPerHour = ordersPerHour
-                  self.targetIncome = targetIncome
-                  startDate = Date()
-                  if renderer == nil { renderer = MoneyFrameRenderer() }
-
-                  if displayLayer == nil {
-                      let layer = AVSampleBufferDisplayLayer()
-                      layer.videoGravity = .resizeAspect
-                      // 不设 controlTimebase：直接用 DisplayImmediately 附件即时上屏
-                      layer.opacity = 1
-                      if let host = hostView {
-                          layer.frame = host.bounds
-                          host.layer.addSublayer(layer)
-                      }
-                      displayLayer = layer
-
-                      let source = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: layer,
-                                                                              playbackDelegate: self)
-                      let controller = AVPictureInPictureController(contentSource: source)
-                      controller.canStartPictureInPictureAutomaticallyFromInline = true
-                      controller.requiresLinearPlayback = true
-                      pipController = controller
-                  }
-
-                  do {
-                      let session = AVAudioSession.sharedInstance()
-                      try session.setCategory(.playback, mode: .moviePlayback, options: [.mixWithOthers])
-                      try session.setActive(true)
-                  } catch {
-                      lastError = "音频会话开了但有点问题：\(error.localizedDescription)"
-                  }
-
-                  renderOnce()
-                  timer?.invalidate()
-                  timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                      Task { @MainActor in self?.renderOnce() }
-                  }
-                  pipController?.startPictureInPicture()
-                  isRunning = true
-              }
-
-              func stop() {
-                  timer?.invalidate()
-                  timer = nil
-                  pipController?.stopPictureInPicture()
-                  displayLayer?.flush()
-                  isRunning = false
-              }
-
-              private func renderOnce() {
-                  guard let renderer, let layer = displayLayer else { return }
-                  let now = Date()
-                  let amount = RiderMath.earned(from: startDate, to: now,
-                                                basePrice: basePrice, ordersPerHour: ordersPerHour)
-                  let orders = UserDefaults.standard.integer(forKey: "todayOrders")
-                  guard let sample = renderer.makeSample(amount: amount,
-                                                         elapsed: Int(now.timeIntervalSince(startDate)),
-                                                         orders: orders,
-                                                         phase: RiderMath.phaseName(now),
-                                                         target: targetIncome) else { return }
-                  if layer.status == .failed {
-                      layer.flush()
-                  }
-                  layer.enqueue(sample)
-                  let st: String
-                  switch layer.status {
-                  case .failed: st = "失败"
-                  case .rendering: st = "渲染中"
-                  case .unknown: st = "未知"
-                  @unknown default: st = "其他"
-                  }
-                  let ready = sample.dataBuffer != nil ? "有数据" : "空数据"
-                  debug = "帧:\(ready) 层:\(st) 尺寸:\(renderer.width)x\(renderer.height)"
-                       + (layer.error.map { " 错误:\($0.localizedDescription)" } ?? "")
-              }
-          }
-
-          // MARK: - 画中画播放代理
-
-          extension PiPFloatingController: AVPictureInPictureSampleBufferPlaybackDelegate {
-
-              nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController,
-                                              setPlaying playing: Bool) {
-                  // 直播流，不做暂停
-              }
-
-              nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ controller: AVPictureInPictureController) -> CMTimeRange {
-                  CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
-              }
-
-              nonisolated func pictureInPictureControllerIsPlaybackPaused(_ controller: AVPictureInPictureController) -> Bool {
-                  false
-              }
-
-              nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController,
-                                              didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
-              }
-
-              nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController,
-                                              skipByInterval skipInterval: CMTime,
-                                              completion completionHandler: @escaping () -> Void) {
-                  completionHandler()
-              }
-          }
-
-          // MARK: - 宿主视图（1×1，用来挂 layer）
-
-          struct PiPHostView: UIViewRepresentable {
-
-              @ObservedObject var controller: PiPFloatingController
-
-              func makeUIView(context: Context) -> UIView {
-                  let view = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-                  view.backgroundColor = .clear
-                  view.isUserInteractionEnabled = false
-                  controller.attach(to: view)
-                  return view
-              }
-
-              func updateUIView(_ uiView: UIView, context: Context) {
-                  controller.attach(to: uiView)
-              }
-          }
-          SWIFT_D
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
           //  ContentView.swift
-          //  控制面板：上班同时开灵动岛 + 画中画悬浮窗
+          //  控制面板：设定计价参数 → 上班 → 灵动岛 / 锁屏开始实时累计
           //
 
           import SwiftUI
@@ -631,82 +267,64 @@ jobs:
           struct ContentView: View {
 
               @StateObject private var manager = LiveActivityManager()
-              @StateObject private var pip = PiPFloatingController()
 
               @AppStorage("basePrice")     private var basePrice: Double = 2.5
               @AppStorage("ordersPerHour")  private var ordersPerHour: Double = 6
               @AppStorage("targetIncome")   private var targetIncome: Double = 180
               @AppStorage("todayOrders")    private var todayOrders: Int = 0
-              @AppStorage("usePiP")         private var usePiP: Bool = true
 
               private var isWorking: Bool { manager.isRunning }
 
               var body: some View {
                   NavigationStack {
-                      ZStack {
-                          PiPHostView(controller: pip)
-                              .ignoresSafeArea()
-                              .allowsHitTesting(false)
-
-                          Form {
-                              Section("计价") {
-                                  numberRow("起步价（元/单）", value: $basePrice, placeholder: "2.5")
-                                  numberRow("跑单效率（单/小时）", value: $ordersPerHour, placeholder: "6")
-                                  numberRow("目标收入（元/天）", value: $targetIncome, placeholder: "180")
-                              }
-
-                              Section("今天") {
-                                  HStack {
-                                      Text("已跑单量")
-                                      Spacer()
-                                      Stepper("\(todayOrders) 单", value: $todayOrders, in: 0...300)
-                                  }
-                                  Text("按当前参数跑满 8 小时约 ¥\(Int(basePrice * ordersPerHour * 8))（未含冲单奖）")
-                                      .font(.footnote)
-                                      .foregroundStyle(.secondary)
-                              }
-
-                              Section {
-                                  Toggle(isOn: $usePiP) {
-                                      VStack(alignment: .leading, spacing: 2) {
-                                          Text("同时开悬浮窗")
-                                          Text("小窗浮在美团、蜂鸟上面，金额一直跳")
-                                              .font(.caption)
-                                              .foregroundStyle(.secondary)
-                                      }
-                                  }
-                              } header: {
-                                  Text("悬浮窗")
-                              } footer: {
-                                  if let err = pip.lastError {
-                                      Text(err).font(.footnote).foregroundStyle(.red)
-                                  } else if !pip.debug.isEmpty {
-                                      Text(pip.debug).font(.caption2).foregroundStyle(.secondary)
-                                  } else {
-                                      Text("开启后会弹出一个小窗，可以拖到屏幕角落。切到接单 App 它也盖在上面。")
-                                          .font(.footnote)
-                                  }
-                              }
-
-                              Section {
-                                  Button {
-                                      if isWorking {
-                                          stopAll()
-                                      } else {
-                                          startAll()
-                                      }
-                                  } label: {
-                                      Text(isWorking ? "下班 · 全部关闭" : "上班 · 开灵动岛")
-                                          .frame(maxWidth: .infinity)
-                                          .font(.headline)
-                                  }
-                                  .buttonStyle(.borderedProminent)
-                                  .tint(isWorking ? .gray : .orange)
-                              } footer: {
-                                  Text(workingTip)
-                                      .font(.footnote)
-                              }
+                      Form {
+                          Section("计价") {
+                              numberRow("起步价（元/单）", value: $basePrice, placeholder: "2.5")
+                              numberRow("跑单效率（单/小时）", value: $ordersPerHour, placeholder: "6")
+                              numberRow("目标收入（元/天）", value: $targetIncome, placeholder: "180")
                           }
+
+                          Section("今天") {
+                              HStack {
+                                  Text("已跑单量")
+                                  Spacer()
+                                  Stepper("\(todayOrders) 单", value: $todayOrders, in: 0...300)
+                              }
+                              Text("按当前参数跑满 8 小时约 ¥\(Int(basePrice * ordersPerHour * 8))（未含冲单奖）")
+                                  .font(.footnote)
+                                  .foregroundStyle(.secondary)
+                          }
+
+                          Section {
+                              Button {
+                                  if isWorking {
+                                      Task { await manager.stop() }
+                                  } else {
+                                      manager.start(basePrice: basePrice,
+                                                    ordersPerHour: ordersPerHour,
+                                                    targetIncome: targetIncome,
+                                                    orders: todayOrders)
+                                  }
+                              } label: {
+                                  Text(isWorking ? "下班 · 收起灵动岛" : "上班 · 开灵动岛")
+                                      .frame(maxWidth: .infinity)
+                                      .font(.headline)
+                              }
+                              .buttonStyle(.borderedProminent)
+                              .tint(isWorking ? .gray : .orange)
+                          } footer: {
+                              Text(workingTip)
+                                  .font(.footnote)
+                          }
+
+                          Section("说明") {
+                              Text("灵动岛收起时，左边是当前应收入，右边是本次出勤时长。")
+                              Text("点开灵动岛还能看到单量、当前时段、离目标还差多少。")
+                              Text("锁屏同样显示，不用解锁就能瞄一眼。")
+                              Text("单次最长 8 小时，跑满要重新点一次上班。")
+                          }
+                          .font(.footnote)
+                          .foregroundStyle(.secondary)
                       }
                       .navigationTitle("滴答到账")
                   }
@@ -714,26 +332,9 @@ jobs:
 
               private var workingTip: String {
                   if isWorking {
-                      return "金额每 5 秒刷新，锁屏、灵动岛、悬浮小窗三处同步；单次最长 8 小时，跑满需重新点一次上班。"
+                      return "金额每 5 秒刷新，锁屏和灵动岛同步；单次最长 8 小时，跑满需重新点一次上班。"
                   }
-                  return "上班后灵动岛出现胶囊，悬浮窗盖在接单 App 上。金额按起步价 × 效率 × 时段倍率逐分钟累加。"
-              }
-
-              private func startAll() {
-                  manager.start(basePrice: basePrice,
-                                ordersPerHour: ordersPerHour,
-                                targetIncome: targetIncome,
-                                orders: todayOrders)
-                  if usePiP {
-                      pip.start(basePrice: basePrice,
-                                ordersPerHour: ordersPerHour,
-                                targetIncome: targetIncome)
-                  }
-              }
-
-              private func stopAll() {
-                  if pip.isRunning { pip.stop() }
-                  Task { await manager.stop() }
+                  return "点上班后灵动岛出现胶囊，金额按起步价 × 效率 × 时段倍率自动累加。"
               }
 
               private func numberRow(_ title: String, value: Binding<Double>, placeholder: String) -> some View {
