@@ -1037,7 +1037,7 @@ jobs:
                                   Spacer()
                                   Text(track.stops.isEmpty ? "还没停过" : track.stopCountText)
                                       .monospacedDigit()
-                                      .foregroundStyle(track.stops.isEmpty ? .secondary : .blue)
+                                      .foregroundStyle(track.stops.isEmpty ? Color.secondary : Color.blue)
                               }
                               NavigationLink {
                                   RoutePage()
