@@ -1467,6 +1467,12 @@ jobs:
                                               .foregroundStyle(.secondary)
                                       }
                                       Spacer(minLength: 0)
+                                      Text("去看看")
+                                          .font(.caption)
+                                          .foregroundStyle(.orange)
+                                      Image(systemName: "chevron.right")
+                                          .font(.caption)
+                                          .foregroundStyle(.tertiary)
                                   }
                               }
                           } footer: {
@@ -1513,29 +1519,45 @@ jobs:
                           }
 
                           Section {
-                              RouteMapView(points: track.points, stops: track.stops, interactive: false)
-                                  .frame(height: 170)
-                                  .clipShape(RoundedRectangle(cornerRadius: 12))
-                                  .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-
-                              HStack {
-                                  Text("今日里程")
-                                  Spacer()
-                                  Text(track.kmText + " 公里")
-                                      .monospacedDigit()
-                                      .foregroundStyle(.orange)
+                              NavigationLink {
+                                  RoutePage()
+                              } label: {
+                                  ZStack(alignment: .bottomTrailing) {
+                                      RouteMapView(points: track.points, stops: track.stops, interactive: false)
+                                          .frame(height: 170)
+                                          .clipShape(RoundedRectangle(cornerRadius: 12))
+                                      Text("看完整轨迹 ›")
+                                          .font(.caption2.weight(.bold))
+                                          .foregroundStyle(.white)
+                                          .padding(.horizontal, 9)
+                                          .padding(.vertical, 5)
+                                          .background(.black.opacity(0.55), in: Capsule())
+                                          .padding(8)
+                                  }
                               }
-                              HStack {
-                                  Text("停留")
-                                  Spacer()
-                                  Text(track.stops.isEmpty ? "还没停过" : track.stopCountText)
-                                      .monospacedDigit()
-                                      .foregroundStyle(track.stops.isEmpty ? Color.secondary : Color.blue)
+                              .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+
+                              NavigationLink {
+                                  RoutePage()
+                              } label: {
+                                  HStack {
+                                      Text("今日里程")
+                                      Spacer()
+                                      Text(track.kmText + " 公里")
+                                          .monospacedDigit()
+                                          .foregroundStyle(.orange)
+                                  }
                               }
                               NavigationLink {
                                   RoutePage()
                               } label: {
-                                  Text(track.hasTrack ? "放大看轨迹" : "查看轨迹地图")
+                                  HStack {
+                                      Text("停留")
+                                      Spacer()
+                                      Text(track.stops.isEmpty ? "还没停过" : track.stopCountText)
+                                          .monospacedDigit()
+                                          .foregroundStyle(track.stops.isEmpty ? Color.secondary : Color.blue)
+                                  }
                               }
                               Button(role: .destructive) {
                                   track.clear()
