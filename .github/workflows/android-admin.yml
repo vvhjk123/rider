@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 3
-                  versionName "1.2"
+                  versionCode 4
+                  versionName "1.3"
               }
 
               buildTypes {
@@ -100,6 +100,10 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
 
               <application
                   android:allowBackup="true"
@@ -115,6 +119,10 @@ jobs:
                           <category android:name="android.intent.category.LAUNCHER" />
                       </intent-filter>
                   </activity>
+                  <service
+                      android:name=".AdminService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
               </application>
           </manifest>
           A_MANIFEST
@@ -370,6 +378,15 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   Settings.load(this)
+                  if (android.os.Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 9)
+                  }
+                  try {
+                      androidx.core.content.ContextCompat.startForegroundService(
+                          this, android.content.Intent(this, AdminService::class.java)
+                      )
+                  } catch (_: Exception) {
+                  }
                   setContent {
                       MaterialTheme(colorScheme = darkColorScheme(primary = Orange)) {
                           AdminApp()
@@ -401,16 +418,13 @@ jobs:
                       if (!silent) loading = true
                       try {
                           val list = Api.listRiders()
-                          riders.clear()
-                          riders.addAll(list)
-                          lastAt = System.currentTimeMillis()
-                          autoErr = ""
+                          Feed.riders = list
+                          Feed.lastAt = System.currentTimeMillis()
+                          Feed.error = ""
                           if (list.isEmpty()) msg = " riders/ 里还没有人上报" else if (!silent) msg = ""
-                          val cur = selected
-                          if (cur != null) selected = list.firstOrNull { it.file == cur.file }
                       } catch (e: Exception) {
-                          autoErr = e.message ?: "加载失败"
-                          if (!silent) msg = autoErr
+                          Feed.error = e.message ?: "加载失败"
+                          if (!silent) msg = Feed.error
                       }
                       loading = false
                   }
@@ -434,10 +448,17 @@ jobs:
                   }
               }
 
-              LaunchedEffect(auto) {
+              LaunchedEffect(Unit) {
                   while (true) {
-                      delay(if (auto) 10_000 else 600_000)
-                      if (auto) refresh(silent = true)
+                      delay(1000)
+                      if (Feed.riders.size != riders.size || riders.firstOrNull()?.updatedAt != Feed.riders.firstOrNull()?.updatedAt || riders.firstOrNull()?.earned != Feed.riders.firstOrNull()?.earned) {
+                          riders.clear()
+                          riders.addAll(Feed.riders)
+                          val cur = selected
+                          if (cur != null) selected = Feed.riders.firstOrNull { it.file == cur.file }
+                      }
+                      lastAt = Feed.lastAt
+                      autoErr = Feed.error
                   }
               }
 
