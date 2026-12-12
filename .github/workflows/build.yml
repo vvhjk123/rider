@@ -755,16 +755,16 @@ jobs:
                       DynamicIsland {
                           DynamicIslandExpandedRegion(.leading) {
                               VStack(alignment: .leading, spacing: 0) {
-                                  Text("已入账")
+                                  Text("预计收入")
                                       .font(.system(size: 10, weight: .semibold))
                                       .foregroundStyle(.white.opacity(0.5))
-                                  Text("¥" + money2(context.state.booked))
+                                  Text("¥" + money2(context.state.earned))
                                       .font(.system(size: 24, weight: .heavy, design: .rounded))
                                       .monospacedDigit()
                                       .foregroundStyle(.orange)
                                       .minimumScaleFactor(0.7)
                                       .lineLimit(1)
-                                  Text("预计 ¥" + money2(context.state.earned))
+                                  Text("已入账 ¥" + money2(context.state.booked))
                                       .font(.system(size: 9.5, weight: .semibold))
                                       .monospacedDigit()
                                       .foregroundStyle(.white.opacity(0.5))
@@ -794,7 +794,7 @@ jobs:
                                       .tint(.orange)
 
                                   HStack(spacing: 8) {
-                                      Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.booked, 0)))
+                                      Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.earned, 0)))
                                           .foregroundStyle(.orange.opacity(0.95))
                                           .monospacedDigit()
                                       Spacer(minLength: 0)
@@ -817,7 +817,7 @@ jobs:
                           }
 
                       } compactLeading: {
-                          Text("¥" + money2(context.state.booked))
+                          Text("¥" + money2(context.state.earned))
                               .font(.system(size: 13, weight: .heavy, design: .rounded))
                               .monospacedDigit()
                               .foregroundStyle(.orange)
@@ -831,7 +831,7 @@ jobs:
                               .frame(maxWidth: 46)
 
                       } minimal: {
-                          Text("¥" + money0(context.state.booked))
+                          Text("¥" + money0(context.state.earned))
                               .font(.system(size: 10, weight: .bold, design: .rounded))
                               .monospacedDigit()
                               .foregroundStyle(.orange)
@@ -841,7 +841,7 @@ jobs:
               }
 
               private func progress(_ state: RiderAttributes.ContentState) -> Double {
-                  min(max(state.booked / max(state.targetIncome, 1), 0), 1)
+                  min(max(state.earned / max(state.targetIncome, 1), 0), 1)
               }
           }
 
@@ -853,14 +853,14 @@ jobs:
                   VStack(spacing: 10) {
                       HStack(alignment: .lastTextBaseline) {
                           VStack(alignment: .leading, spacing: 1) {
-                              Text("已入账")
+                              Text("预计收入")
                                   .font(.system(size: 10, weight: .semibold))
                                   .foregroundStyle(.white.opacity(0.5))
-                              Text("¥" + money2(context.state.booked))
+                              Text("¥" + money2(context.state.earned))
                                   .font(.system(size: 32, weight: .heavy, design: .rounded))
                                   .monospacedDigit()
                                   .foregroundStyle(.orange)
-                              Text("预计 ¥" + money2(context.state.earned))
+                              Text("已入账 ¥" + money2(context.state.booked))
                                   .font(.system(size: 10.5, weight: .semibold))
                                   .monospacedDigit()
                                   .foregroundStyle(.white.opacity(0.55))
@@ -879,12 +879,12 @@ jobs:
                           }
                       }
 
-                      ProgressView(value: min(max(context.state.booked / max(context.state.targetIncome, 1), 0), 1))
+                      ProgressView(value: min(max(context.state.earned / max(context.state.targetIncome, 1), 0), 1))
                           .progressViewStyle(.linear)
                           .tint(.orange)
 
                       HStack(spacing: 10) {
-                          Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.booked, 0)))
+                          Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.earned, 0)))
                               .foregroundStyle(.orange.opacity(0.95))
                               .monospacedDigit()
                           Spacer(minLength: 0)
