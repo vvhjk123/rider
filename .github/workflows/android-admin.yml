@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 6
-                  versionName "1.5"
+                  versionCode 7
+                  versionName "1.6"
               }
 
               buildTypes {
@@ -648,15 +648,6 @@ jobs:
                   }
               }
 
-              fun handle(file: String, ok: Boolean) {
-                  scope.launch {
-                      loading = true
-                      msg = Api.approve(file, ok, if (ok) "准了，注意安全" else "今天人手紧，尽量来")
-                      loading = false
-                      refresh()
-                  }
-              }
-
               LaunchedEffect(Unit) { refresh() }
 
               LaunchedEffect(auto) {
@@ -693,7 +684,7 @@ jobs:
                       Column(Modifier.weight(1f)) {
                           Text(if (detail == null) "滴答站长" else detail.name,
                               color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-                          Text(if (detail == null) "看谁在线、谁跑够、谁请假" else "一个人的今天",
+                          Text(if (detail == null) "看谁在线、谁跑够" else "一个人的今天",
                               color = SubText, fontSize = 11.sp)
                       }
                       Column(horizontalAlignment = Alignment.End,
@@ -714,10 +705,9 @@ jobs:
 
                   Box(Modifier.weight(1f)) {
                       when {
-                          detail != null -> DetailPage(detail) { ok -> handle(detail.file, ok) }
+                          detail != null -> DetailPage(detail)
                           tab == 0 -> OverviewPage(riders, msg) { selected = it }
                           tab == 1 -> RidersPage(riders, msg) { selected = it }
-                          tab == 2 -> LeavePage(riders, msg) { file, ok -> handle(file, ok) }
                           else -> SettingsPage(ctx, onSaved = { refresh() }, onAutoChange = { v -> auto = v })
                       }
                   }
@@ -729,8 +719,7 @@ jobs:
                       ) {
                           TabItem("总览", tab == 0) { tab = 0 }
                           TabItem("骑手", tab == 1) { tab = 1 }
-                          TabItem("请假", tab == 2) { tab = 2 }
-                          TabItem("设置", tab == 3) { tab = 3 }
+                          TabItem("设置", tab == 2) { tab = 2 }
                       }
                   }
               }
@@ -880,7 +869,7 @@ jobs:
           }
 
           @Composable
-          fun DetailPage(r: Rider, onLeave: (Boolean) -> Unit) {
+          fun DetailPage(r: Rider) {
               Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                   CardBox {
                       Text("预计收入", color = SubText, fontSize = 12.sp)
@@ -921,29 +910,6 @@ jobs:
                           }
                       }
                   }
-                  CardBox {
-                      Text("请假", color = SubText, fontSize = 12.sp)
-                      Spacer(Modifier.height(4.dp))
-                      val st = when (r.leaveStatus) {
-                          "pending" -> "在申请：" + (r.leaveReason.ifEmpty { "没写原因" })
-                          "approved" -> "已批（" + r.leaveNote + "）"
-                          "rejected" -> "已驳回（" + r.leaveNote + "）"
-                          else -> "没有请假申请"
-                      }
-                      Text(st, color = if (r.leaveStatus == "pending") Orange else Color.White, fontSize = 13.sp)
-                      if (r.leaveStatus == "pending") {
-                          Spacer(Modifier.height(10.dp))
-                          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                              Button(onClick = { onLeave(true) }, modifier = Modifier.weight(1f),
-                                  colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
-                                  Text("同意", color = Color.Black, fontSize = 13.sp)
-                              }
-                              OutlinedButton(onClick = { onLeave(false) }, modifier = Modifier.weight(1f)) {
-                                  Text("不同意", color = Color.White, fontSize = 13.sp)
-                              }
-                          }
-                      }
-                  }
                   Spacer(Modifier.height(20.dp))
               }
           }
@@ -975,59 +941,6 @@ jobs:
           }
 
           @Composable
-          fun LeavePage(riders: List<Rider>, msg: String, onHandle: (String, Boolean) -> Unit) {
-              val pending = riders.filter { it.leaveStatus == "pending" }
-              val done = riders.filter { it.leaveStatus == "approved" || it.leaveStatus == "rejected" }
-              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                  Spacer(Modifier.height(8.dp))
-                  CardBox {
-                      Text("待批", color = SubText, fontSize = 12.sp)
-                      Spacer(Modifier.height(6.dp))
-                      if (pending.isEmpty()) {
-                          Text("没有人请假", color = SubText, fontSize = 12.sp)
-                      } else {
-                          pending.forEach { r ->
-                              Column(Modifier.padding(vertical = 6.dp)) {
-                                  Text(r.name, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                                  Text(r.leaveReason.ifEmpty { "没写原因" }, color = SubText, fontSize = 12.sp)
-                                  Spacer(Modifier.height(6.dp))
-                                  Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                      Button(onClick = { onHandle(r.file, true) },
-                                          colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
-                                          Text("同意", color = Color.Black, fontSize = 13.sp)
-                                      }
-                                      OutlinedButton(onClick = { onHandle(r.file, false) }) {
-                                          Text("不同意", color = Color.White, fontSize = 13.sp)
-                                      }
-                                  }
-                              }
-                          }
-                      }
-                  }
-                  CardBox {
-                      Text("已处理", color = SubText, fontSize = 12.sp)
-                      Spacer(Modifier.height(6.dp))
-                      if (done.isEmpty()) {
-                          Text("还没有处理记录", color = SubText, fontSize = 12.sp)
-                      } else {
-                          done.forEach { r ->
-                              Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                  horizontalArrangement = Arrangement.SpaceBetween) {
-                                  Text(r.name, color = Color.White, fontSize = 13.sp)
-                                  Text(if (r.leaveStatus == "approved") "已批" else "驳回",
-                                      color = if (r.leaveStatus == "approved") GreenC else RedC, fontSize = 12.sp)
-                              }
-                          }
-                      }
-                  }
-                  if (msg.isNotEmpty()) {
-                      Text(msg, color = SubText, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 20.dp))
-                  }
-                  Spacer(Modifier.height(20.dp))
-              }
-          }
-
-          @Composable
           fun SettingsPage(ctx: android.content.Context, onSaved: () -> Unit, onAutoChange: (Boolean) -> Unit) {
               var token by remember { mutableStateOf(Settings.token) }
               var autoOn by remember { mutableStateOf(Settings.auto) }
@@ -1052,8 +965,8 @@ jobs:
                       }
                   }
                   CardBox {
-                      Text("批请假要 token", color = SubText, fontSize = 12.sp)
-                      Text("看数据不用 token。只有「同意 / 不同意」要写回仓库，才需要填一次。", color = SubText,
+                      Text("token（可以不填）", color = SubText, fontSize = 12.sp)
+                      Text("看数据完全不需要。只有以后要写回仓库才用得上，留空就行。", color = SubText,
                           fontSize = 11.sp)
                       Spacer(Modifier.height(8.dp))
                       OutlinedTextField(token, { token = it }, label = { Text("GitHub token（可留空）", fontSize = 11.sp) },
@@ -1072,7 +985,7 @@ jobs:
                       Text(
                           "1. 骑手在 iPhone 上点「上报今天的数据给站长」。\n" +
                               "2. 这里每 10 秒自己拉一次，不用点刷新。\n" +
-                              "3. 有请假的话，点「同意」就写回去了。",
+                              "3. 点任意一个人能看今天的路线和停留。",
                           color = SubText, fontSize = 11.sp
                       )
                   }
