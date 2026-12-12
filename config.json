@@ -1,0 +1,12 @@
+{
+  "version": "8.5",
+  "note": "这次调好了：起步价 2.5，6 单/小时，目标 180。想改就跟我说，我改这份配置，你开 App 自动生效。",
+  "basePrice": 2.5,
+  "ordersPerHour": 6,
+  "targetIncome": 180,
+  "factorMorning": 1.35,
+  "factorNoon": 1.40,
+  "factorEvening": 1.45,
+  "factorNight": 1.20,
+  "factorOther": 1.00
+}
