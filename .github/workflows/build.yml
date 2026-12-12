@@ -10,7 +10,7 @@ jobs:
     steps:
       - name: fetch sources
         run: |
-          curl -L --fail -o src.zip "https://aka.doubaocdn.com/s/UBret9XtZQ"
+          curl -L --fail -o src.zip "https://aka.doubaocdn.com/s/SVV1MUFYwn"
           unzip -q src.zip
 
       - name: generate project
