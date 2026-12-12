@@ -59,6 +59,9 @@ jobs:
               @Published private(set) var isRunning = false
               @Published private(set) var orders: Int = UserDefaults.standard.integer(forKey: "todayOrders")
               @Published private(set) var earned: Double = 0
+              @Published private(set) var lastError: String?
+              @Published private(set) var lastEvent: String = "还没上班"
+              @Published private(set) var activityCount: Int = 0
 
               private var activity: Activity<RiderAttributes>?
               private var refreshTask: Task<Void, Never>?
@@ -103,9 +106,23 @@ jobs:
 
               // MARK: - 生命周期
 
-              func start(basePrice: Double, ordersPerHour: Double, targetIncome: Double, orders: Int) {
-                  guard #available(iOS 16.2, *) else { return }
-                  guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+              func start(basePrice: Double, ordersPerHour: Double, targetIncome: Double, orders: Int) async {
+                  lastError = nil
+
+                  guard #available(iOS 16.2, *) else {
+                      lastError = "系统版本低于 iOS 16.1，灵动岛用不了"
+                      return
+                  }
+                  guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+                      lastError = "系统里的「实时活动」被关了：设置 → 滴答到账 → 实时活动，打开后再试"
+                      return
+                  }
+
+                  // 先清掉之前残留的（旧的没结束会占名额，导致新建失败）
+                  for old in Activity<RiderAttributes>.activities {
+                      await old.end(nil, dismissalPolicy: .immediate)
+                  }
+                  activityCount = Activity<RiderAttributes>.activities.count
 
                   self.basePrice = basePrice
                   self.targetIncome = targetIncome
@@ -131,11 +148,19 @@ jobs:
                           pushType: nil
                       )
                       isRunning = true
+                      lastEvent = "已开启 " + timeText(Date())
                       SilentKeeper.shared.start()   // 后台保活，保证点记单后岛能立刻变
                       scheduleRefresh()
                   } catch {
-                      print("开启实时活动失败: \(error)")
+                      lastError = "创建失败：" + String(describing: error)
+                      lastEvent = "创建失败 " + timeText(Date())
                   }
+              }
+
+              private func timeText(_ d: Date) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "HH:mm:ss"
+                  return f.string(from: d)
               }
 
               /// 记一单：单量 +1、金额立刻入账，灵动岛同步
@@ -144,6 +169,7 @@ jobs:
                   orders += 1
                   UserDefaults.standard.set(orders, forKey: "todayOrders")
                   earned += unitPrice()
+                  lastEvent = "入账一单 " + timeText(Date())
                   Task { await push() }
               }
 
@@ -153,6 +179,7 @@ jobs:
                   orders -= 1
                   UserDefaults.standard.set(orders, forKey: "todayOrders")
                   earned = max(0, earned - unitPrice())
+                  lastEvent = "撤销一单 " + timeText(Date())
                   Task { await push() }
               }
 
@@ -177,7 +204,8 @@ jobs:
                       phase: phaseName(now),
                       updatedAt: now
                   )
-                  await activity.update(.init(state: state, staleDate: now.addingTimeInterval(300)))
+                  await activity.update(.init(state: state, staleDate: now.addingTimeInterval(900)))
+                  activityCount = Activity<RiderAttributes>.activities.count
               }
 
               func stop() async {
@@ -188,6 +216,7 @@ jobs:
                   SilentKeeper.shared.stop()
                   self.activity = nil
                   isRunning = false
+                  lastEvent = "已下班 " + timeText(Date())
               }
           }
           SWIFT_B
@@ -437,10 +466,12 @@ jobs:
                                   if isWorking {
                                       Task { await manager.stop() }
                                   } else {
-                                      manager.start(basePrice: basePrice,
-                                                    ordersPerHour: ordersPerHour,
-                                                    targetIncome: targetIncome,
-                                                    orders: manager.orders)
+                                      Task {
+                                          await manager.start(basePrice: basePrice,
+                                                              ordersPerHour: ordersPerHour,
+                                                              targetIncome: targetIncome,
+                                                              orders: manager.orders)
+                                      }
                                   }
                               } label: {
                                   Text(isWorking ? "下班 · 收起灵动岛" : "上班 · 开灵动岛")
@@ -453,6 +484,31 @@ jobs:
                               Text(isWorking
                                    ? "金额按真实单量累计，点一单入一单；单次最长 8 小时，跑满要重新点一次上班。"
                                    : "上班后灵动岛显示当前应收入，接到单点岛上的按钮就能入账。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              HStack {
+                                  Text("实时活动")
+                                  Spacer()
+                                  Text(manager.isRunning ? "运行中 · \(manager.activityCount) 个" : "未开启")
+                                      .foregroundStyle(manager.isRunning ? .orange : .secondary)
+                              }
+                              HStack {
+                                  Text("最后动作")
+                                  Spacer()
+                                  Text(manager.lastEvent)
+                                      .foregroundStyle(.secondary)
+                              }
+                              if let err = manager.lastError {
+                                  Text(err)
+                                      .font(.footnote)
+                                      .foregroundStyle(.red)
+                              }
+                          } header: {
+                              Text("状态")
+                          } footer: {
+                              Text("岛没出来时，这行会写清原因，照着改就行。")
                                   .font(.footnote)
                           }
 
