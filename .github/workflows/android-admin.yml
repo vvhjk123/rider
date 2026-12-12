@@ -1,0 +1,791 @@
+name: Build Admin APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: write sources
+        run: |
+          mkdir -p  app app/src/main app/src/main/java/com/example/didaadmin app/src/main/res/values
+          cat > settings.gradle <<'A_SETTINGS'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DidaAdmin"
+          include ':app'
+          A_SETTINGS
+          cat > build.gradle <<'A_ROOT'
+          buildscript {
+              repositories { google(); mavenCentral() }
+              dependencies {
+                  classpath 'com.android.tools.build:gradle:8.1.4'
+                  classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.10'
+              }
+          }
+          A_ROOT
+          cat > gradle.properties <<'A_PROPS'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          A_PROPS
+          cat > app/build.gradle <<'A_APP'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.example.didaadmin'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.example.didaadmin"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+
+              buildTypes {
+                  release { minifyEnabled false }
+                  debug { }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+              buildFeatures { compose true }
+              composeOptions { kotlinCompilerExtensionVersion '1.5.3' }
+              packagingOptions { resources.excludes += '/META-INF/{AL2.0,LGPL2.1}' }
+          }
+
+          dependencies {
+              implementation platform('androidx.compose:compose-bom:2023.10.01')
+              implementation 'androidx.compose.ui:ui'
+              implementation 'androidx.compose.foundation:foundation'
+              implementation 'androidx.compose.material3:material3'
+              implementation 'androidx.compose.material:material-icons-extended'
+              implementation 'androidx.activity:activity-compose:1.8.0'
+              implementation 'androidx.core:core-ktx:1.12.0'
+              implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.6.2'
+          }
+          A_APP
+          cat > app/src/main/AndroidManifest.xml <<'A_MANIFEST'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="滴答站长"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.DidaAdmin">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          A_MANIFEST
+          cat > app/src/main/res/values/themes.xml <<'A_THEMES'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.DidaAdmin" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:statusBarColor">#0B0B0D</item>
+                  <item name="android:navigationBarColor">#0B0B0D</item>
+                  <item name="android:windowBackground">#0B0B0D</item>
+              </style>
+          </resources>
+          A_THEMES
+          cat > app/src/main/java/com/example/didaadmin/Settings.kt <<'K_SETTINGS'
+          package com.example.didaadmin
+
+          import android.content.Context
+
+          /** 站长端只存两样东西：token 和仓库 */
+          object Settings {
+              private const val SP = "dida_admin"
+              var token: String = ""
+              var repo: String = "vvhjk123/rider"
+
+              fun load(c: Context) {
+                  val sp = c.getSharedPreferences(SP, Context.MODE_PRIVATE)
+                  token = sp.getString("token", "") ?: ""
+                  repo = sp.getString("repo", "vvhjk123/rider") ?: "vvhjk123/rider"
+                  Api.token = token
+                  Api.repo = repo
+              }
+
+              fun save(c: Context, t: String, r: String) {
+                  token = t
+                  repo = r
+                  Api.token = t
+                  Api.repo = r
+                  c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
+                      .putString("token", t).putString("repo", r).apply()
+              }
+          }
+          K_SETTINGS
+          cat > app/src/main/java/com/example/didaadmin/Api.kt <<'K_API'
+          package com.example.didaadmin
+
+          import android.util.Base64
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          data class Stop(val lat: Double, val lon: Double, val start: Long, val end: Long) {
+              val minutes: Int get() = (((end - start) / 60).toInt()).coerceAtLeast(1)
+          }
+
+          data class Rider(
+              val file: String,
+              val name: String,
+              val orders: Int,
+              val earned: Double,
+              val booked: Double,
+              val target: Double,
+              val running: Boolean,
+              val onlineSeconds: Int,
+              val updatedAt: Long,
+              val distance: Int,
+              val stops: List<Stop>,
+              val points: List<Pair<Double, Double>>,
+              val leaveStatus: String,
+              val leaveNote: String,
+              val leaveReason: String
+          ) {
+              val progress: Float get() = if (target <= 0) 0f else (earned / target).toFloat().coerceIn(0f, 1f)
+              val reached: Boolean get() = earned >= target
+              val perOrder: Double get() = if (orders > 0) earned / orders else 0.0
+              val km: Double get() = distance / 1000.0
+          }
+
+          object Api {
+
+              var token: String = ""
+              var repo: String = "vvhjk123/rider"
+
+              private fun open(url: String, method: String = "GET"): HttpURLConnection {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.requestMethod = method
+                  c.connectTimeout = 15000
+                  c.readTimeout = 25000
+                  c.setRequestProperty("Authorization", "Bearer $token")
+                  c.setRequestProperty("Accept", "application/vnd.github+json")
+                  c.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                  return c
+              }
+
+              private fun read(c: HttpURLConnection): String {
+                  val s = if (c.responseCode in 200..299) c.inputStream else c.errorStream
+                  return BufferedReader(InputStreamReader(s)).readText()
+              }
+
+              /** 列出 riders/ 下所有骑手，并逐个读内容 */
+              suspend fun listRiders(): List<Rider> = withContext(Dispatchers.IO) {
+                  val dirUrl = "https://api.github.com/repos/$repo/contents/riders"
+                  val c = open(dirUrl)
+                  val body = read(c)
+                  val code = c.responseCode
+                  if (code == 404) return@withContext emptyList()
+                  if (code == 401) throw Exception("token 无效或过期")
+                  if (code == 403) throw Exception("没权限（token 要有 Contents 读取权限）")
+                  if (code !in 200..299) throw Exception("读取名单失败：HTTP $code")
+                  val arr = JSONArray(body)
+                  val out = mutableListOf<Rider>()
+                  for (i in 0 until arr.length()) {
+                      val item = arr.optJSONObject(i) ?: continue
+                      val fileName = item.optString("name")
+                      if (!fileName.endsWith(".json")) continue
+                      try {
+                          val fc = open("https://api.github.com/repos/$repo/contents/riders/$fileName")
+                          val fbody = read(fc)
+                          if (fc.responseCode !in 200..299) continue
+                          val fo = JSONObject(fbody)
+                          val content = fo.optString("content").replace("\n", "")
+                          val raw = String(Base64.decode(content, Base64.DEFAULT))
+                          out.add(parse(fileName, JSONObject(raw)))
+                      } catch (_: Exception) {
+                      }
+                  }
+                  out.sortedByDescending { it.earned }
+              }
+
+              private fun parse(file: String, j: JSONObject): Rider {
+                  val stops = mutableListOf<Stop>()
+                  j.optJSONArray("stops")?.let { a ->
+                      for (i in 0 until a.length()) {
+                          val o = a.optJSONObject(i) ?: continue
+                          stops.add(Stop(o.optDouble("lat"), o.optDouble("lon"), o.optLong("start"), o.optLong("end")))
+                      }
+                  }
+                  val pts = mutableListOf<Pair<Double, Double>>()
+                  j.optJSONArray("points")?.let { a ->
+                      for (i in 0 until a.length()) {
+                          val p = a.optJSONArray(i) ?: continue
+                          if (p.length() >= 2) pts.add(Pair(p.getDouble(0), p.getDouble(1)))
+                      }
+                  }
+                  val leave = j.optJSONObject("leave")
+                  return Rider(
+                      file = file,
+                      name = j.optString("name", file.removeSuffix(".json")),
+                      orders = j.optInt("todayOrders", 0),
+                      earned = j.optDouble("earned", 0.0),
+                      booked = j.optDouble("booked", 0.0),
+                      target = j.optDouble("target", 180.0),
+                      running = j.optBoolean("running", false),
+                      onlineSeconds = j.optInt("onlineSeconds", 0),
+                      updatedAt = j.optLong("updatedAt", 0L),
+                      distance = j.optInt("distance", 0),
+                      stops = stops,
+                      points = pts,
+                      leaveStatus = leave?.optString("status", "") ?: "",
+                      leaveNote = leave?.optString("note", "") ?: "",
+                      leaveReason = leave?.optString("reason", "") ?: ""
+                  )
+              }
+
+              /** 批准或驳回某个骑手的请假 */
+              suspend fun approve(file: String, approved: Boolean, note: String): String = withContext(Dispatchers.IO) {
+                  val url = "https://api.github.com/repos/$repo/contents/riders/$file"
+                  val c = open(url)
+                  val body = read(c)
+                  if (c.responseCode != 200) return@withContext "读不到这个骑手：HTTP ${c.responseCode}"
+                  val fo = JSONObject(body)
+                  val sha = fo.optString("sha")
+                  val content = fo.optString("content").replace("\n", "")
+                  val j = JSONObject(String(Base64.decode(content, Base64.DEFAULT)))
+                  val leave = j.optJSONObject("leave") ?: JSONObject()
+                  leave.put("status", if (approved) "approved" else "rejected")
+                  leave.put("note", note)
+                  leave.put("by", "站长")
+                  j.put("leave", leave)
+
+                  val payload = JSONObject()
+                  payload.put("message", "站长处理请假：${j.optString("name")} " + if (approved) "同意" else "不同意")
+                  payload.put("content", Base64.encodeToString(j.toString(2).toByteArray(), Base64.NO_WRAP))
+                  if (sha.isNotEmpty()) payload.put("sha", sha)
+
+                  val pc = open(url, "PUT")
+                  pc.doOutput = true
+                  pc.setRequestProperty("Content-Type", "application/json")
+                  pc.outputStream.write(payload.toString().toByteArray())
+                  val pcode = pc.responseCode
+                  if (pcode in 200..299) "已处理：${j.optString("name")}" else "处理失败：HTTP $pcode"
+              }
+          }
+          K_API
+          cat > app/src/main/java/com/example/didaadmin/MainActivity.kt <<'K_MAIN'
+          package com.example.didaadmin
+
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.compose.foundation.Canvas
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.Path
+          import androidx.compose.ui.graphics.StrokeCap
+          import androidx.compose.ui.graphics.drawscope.Stroke
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import kotlinx.coroutines.launch
+
+          val Orange = Color(0xFFFF8A1F)
+          val BgDark = Color(0xFF0B0B0D)
+          val CardDark = Color(0xFF16161A)
+          val SubText = Color(0xFF8E8E97)
+          val GreenC = Color(0xFF34D399)
+          val BlueC = Color(0xFF3B82F6)
+          val RedC = Color(0xFFFF5A5F)
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Settings.load(this)
+                  setContent {
+                      MaterialTheme(colorScheme = darkColorScheme(primary = Orange)) {
+                          AdminApp()
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun AdminApp() {
+              val ctx = LocalContext.current
+              val scope = rememberCoroutineScope()
+              val riders = remember { mutableStateListOf<Rider>() }
+              var loading by remember { mutableStateOf(false) }
+              var msg by remember { mutableStateOf("") }
+              var tab by remember { mutableStateOf(0) }
+              var selected by remember { mutableStateOf<Rider?>(null) }
+
+              fun refresh() {
+                  if (Api.token.isEmpty()) {
+                      msg = "先去「设置」填 GitHub token"
+                      return
+                  }
+                  scope.launch {
+                      loading = true
+                      msg = ""
+                      try {
+                          val list = Api.listRiders()
+                          riders.clear()
+                          riders.addAll(list)
+                          if (list.isEmpty()) msg = " riders/ 里还没有人上报"
+                      } catch (e: Exception) {
+                          msg = e.message ?: "加载失败"
+                      }
+                      loading = false
+                  }
+              }
+
+              fun handle(file: String, ok: Boolean) {
+                  scope.launch {
+                      loading = true
+                      msg = Api.approve(file, ok, if (ok) "准了，注意安全" else "今天人手紧，尽量来")
+                      loading = false
+                      refresh()
+                  }
+              }
+
+              LaunchedEffect(Unit) { refresh() }
+
+              val detail = selected
+              Column(Modifier.fillMaxSize().background(BgDark)) {
+                  Row(
+                      Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 14.dp, bottom = 4.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      if (detail != null) {
+                          Text("‹ 返回", color = Orange, fontSize = 15.sp,
+                              modifier = Modifier.clickable { selected = null }.padding(end = 10.dp))
+                      }
+                      Column(Modifier.weight(1f)) {
+                          Text(if (detail == null) "滴答站长" else detail.name,
+                              color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                          Text(if (detail == null) "看谁在线、谁跑够、谁请假" else "一个人的今天",
+                              color = SubText, fontSize = 11.sp)
+                      }
+                      Text(if (loading) "刷新中…" else "刷新", color = Orange, fontSize = 13.sp,
+                          modifier = Modifier.clickable { refresh() }.padding(8.dp))
+                  }
+
+                  Box(Modifier.weight(1f)) {
+                      when {
+                          detail != null -> DetailPage(detail) { ok -> handle(detail.file, ok) }
+                          tab == 0 -> OverviewPage(riders, msg) { selected = it }
+                          tab == 1 -> RidersPage(riders, msg) { selected = it }
+                          tab == 2 -> LeavePage(riders, msg) { file, ok -> handle(file, ok) }
+                          else -> SettingsPage(ctx) { refresh() }
+                      }
+                  }
+
+                  if (detail == null) {
+                      Row(
+                          Modifier.fillMaxWidth().background(Color(0xFF0E0E11)).padding(vertical = 8.dp),
+                          horizontalArrangement = Arrangement.SpaceEvenly
+                      ) {
+                          TabItem("总览", tab == 0) { tab = 0 }
+                          TabItem("骑手", tab == 1) { tab = 1 }
+                          TabItem("请假", tab == 2) { tab = 2 }
+                          TabItem("设置", tab == 3) { tab = 3 }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun TabItem(name: String, active: Boolean, onClick: () -> Unit) {
+              Text(name, color = if (active) Orange else SubText, fontSize = 13.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  modifier = Modifier.clickable { onClick() }.padding(horizontal = 14.dp, vertical = 6.dp))
+          }
+
+          @Composable
+          fun CardBox(content: @Composable ColumnScope.() -> Unit) {
+              Column(
+                  Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
+                      .background(CardDark, RoundedCornerShape(16.dp)).padding(14.dp),
+                  content = content
+              )
+          }
+
+          fun onlineText(sec: Int): String {
+              val h = sec / 3600
+              val m = (sec % 3600) / 60
+              return if (h > 0) "%d 小时 %02d 分".format(h, m) else "%d 分".format(m)
+          }
+
+          fun agoText(t: Long): String {
+              if (t <= 0) return "没上报过"
+              val s = ((System.currentTimeMillis() - t) / 1000).toInt()
+              return when {
+                  s < 60 -> "刚刚上报"
+                  s < 3600 -> "${s / 60} 分钟前"
+                  s < 86400 -> "${s / 3600} 小时前"
+                  else -> "${s / 86400} 天前"
+              }
+          }
+
+          @Composable
+          fun OverviewPage(riders: List<Rider>, msg: String, onClick: (Rider) -> Unit) {
+              val totalEarned = riders.sumOf { it.earned }
+              val totalOrders = riders.sumOf { it.orders }
+              val online = riders.count { it.running }
+              val reached = riders.count { it.reached }
+              val km = riders.sumOf { it.km }
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  Spacer(Modifier.height(8.dp))
+                  CardBox {
+                      Text("今天全站", color = SubText, fontSize = 12.sp)
+                      Text("¥" + String.format("%.0f", totalEarned), color = Orange, fontSize = 40.sp,
+                          fontWeight = FontWeight.Bold)
+                      Text("$totalOrders 单 · $online 人在线 · $reached 人达标", color = SubText, fontSize = 12.sp)
+                  }
+                  Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                      MiniStat("在线", "$online/${riders.size}", if (online > 0) GreenC else SubText, Modifier.weight(1f))
+                      MiniStat("达标", "${reached}人", if (reached > 0) Orange else SubText, Modifier.weight(1f))
+                      MiniStat("总里程", String.format("%.1f km", km), Color.White, Modifier.weight(1f))
+                  }
+                  CardBox {
+                      Text("谁跑得最多", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(6.dp))
+                      if (riders.isEmpty()) {
+                          Text(msg.ifEmpty { "还没拉到数据，点右上角刷新" }, color = SubText, fontSize = 12.sp)
+                      } else {
+                          riders.take(5).forEachIndexed { i, r ->
+                              Row(
+                                  Modifier.fillMaxWidth().clickable { onClick(r) }.padding(vertical = 7.dp),
+                                  verticalAlignment = Alignment.CenterVertically
+                              ) {
+                                  Text("${i + 1}", color = if (i == 0) Orange else SubText, fontSize = 13.sp,
+                                      modifier = Modifier.width(22.dp))
+                                  Text(r.name, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f),
+                                      maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                  Text(r.orders.toString() + " 单", color = SubText, fontSize = 12.sp,
+                                      modifier = Modifier.padding(end = 10.dp))
+                                  Text("¥" + String.format("%.0f", r.earned), color = Orange, fontSize = 14.sp,
+                                      fontWeight = FontWeight.SemiBold)
+                              }
+                          }
+                      }
+                  }
+                  if (msg.isNotEmpty()) {
+                      Text(msg, color = RedC, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 20.dp))
+                  }
+                  Spacer(Modifier.height(20.dp))
+              }
+          }
+
+          @Composable
+          fun MiniStat(title: String, value: String, color: Color, modifier: Modifier = Modifier) {
+              Column(modifier.padding(6.dp).background(CardDark, RoundedCornerShape(14.dp)).padding(12.dp)) {
+                  Text(title, color = SubText, fontSize = 11.sp)
+                  Text(value, color = color, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+              }
+          }
+
+          @Composable
+          fun RidersPage(riders: List<Rider>, msg: String, onClick: (Rider) -> Unit) {
+              if (riders.isEmpty()) {
+                  Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                      Spacer(Modifier.height(40.dp))
+                      Text(msg.ifEmpty { "还没有骑手在上报" }, color = SubText, fontSize = 13.sp)
+                      Spacer(Modifier.height(8.dp))
+                      Text("让骑手在 iPhone 上填名字 + token，点「上报今天的数据给站长」", color = SubText,
+                          fontSize = 11.sp)
+                  }
+              } else {
+                  LazyColumn(Modifier.fillMaxSize()) {
+                      items(riders) { r ->
+                          CardBox {
+                              Row(Modifier.fillMaxWidth().clickable { onClick(r) },
+                                  verticalAlignment = Alignment.CenterVertically) {
+                                  Column(Modifier.weight(1f)) {
+                                      Row(verticalAlignment = Alignment.CenterVertically) {
+                                          Box(Modifier.size(7.dp).background(
+                                              if (r.running) GreenC else Color(0xFF4A4A52), RoundedCornerShape(4.dp)))
+                                          Spacer(Modifier.width(6.dp))
+                                          Text(r.name, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                      }
+                                      Spacer(Modifier.height(3.dp))
+                                      Text(
+                                          (if (r.running) "在跑 · " + onlineText(r.onlineSeconds) else "离线") +
+                                              " · " + agoText(r.updatedAt),
+                                          color = SubText, fontSize = 11.sp
+                                      )
+                                  }
+                                  Column(horizontalAlignment = Alignment.End) {
+                                      Text("¥" + String.format("%.1f", r.earned), color = Orange, fontSize = 19.sp,
+                                          fontWeight = FontWeight.Bold)
+                                      Text(r.orders.toString() + " 单", color = SubText, fontSize = 12.sp)
+                                  }
+                              }
+                              Spacer(Modifier.height(8.dp))
+                              LinearProgressIndicator(progress = r.progress, modifier = Modifier.fillMaxWidth(),
+                                  color = if (r.reached) GreenC else Orange)
+                              Spacer(Modifier.height(4.dp))
+                              Text(
+                                  if (r.reached) "已完成今天 ¥" + String.format("%.0f", r.target)
+                                  else "还差 ¥" + String.format("%.1f", (r.target - r.earned).coerceAtLeast(0.0)) +
+                                      " · 里程 " + String.format("%.1f", r.km) + " km",
+                                  color = if (r.reached) GreenC else SubText, fontSize = 11.sp
+                              )
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun DetailPage(r: Rider, onLeave: (Boolean) -> Unit) {
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  CardBox {
+                      Text("预计收入", color = SubText, fontSize = 12.sp)
+                      Text("¥" + String.format("%.2f", r.earned), color = Orange, fontSize = 38.sp,
+                          fontWeight = FontWeight.Bold)
+                      Text("已入账 ¥" + String.format("%.2f", r.booked) + " · ${r.orders} 单 · 均单 ¥" +
+                          String.format("%.1f", r.perOrder), color = SubText, fontSize = 12.sp)
+                  }
+                  Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                      MiniStat("状态", if (r.running) "在跑" else "离线", if (r.running) GreenC else SubText, Modifier.weight(1f))
+                      MiniStat("在线", onlineText(r.onlineSeconds), Color.White, Modifier.weight(1f))
+                      MiniStat("里程", String.format("%.1f km", r.km), Color.White, Modifier.weight(1f))
+                  }
+                  CardBox {
+                      Text("今日路线", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(8.dp))
+                      if (r.points.size < 2) {
+                          Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
+                              Text("还没传轨迹点（骑手点一次「上报」就会带上今天的路线）", color = SubText,
+                                  fontSize = 11.sp)
+                          }
+                      } else {
+                          TrackCanvas(r.points, r.stops)
+                      }
+                  }
+                  CardBox {
+                      Text("停留", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(4.dp))
+                      if (r.stops.isEmpty()) {
+                          Text("没有停留记录", color = SubText, fontSize = 12.sp)
+                      } else {
+                          r.stops.reversed().take(10).forEach { s ->
+                              Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                  horizontalArrangement = Arrangement.SpaceBetween) {
+                                  Text("%.4f, %.4f".format(s.lat, s.lon), color = Color.White, fontSize = 12.sp)
+                                  Text(s.minutes.toString() + " 分钟", color = BlueC, fontSize = 12.sp)
+                              }
+                          }
+                      }
+                  }
+                  CardBox {
+                      Text("请假", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(4.dp))
+                      val st = when (r.leaveStatus) {
+                          "pending" -> "在申请：" + (r.leaveReason.ifEmpty { "没写原因" })
+                          "approved" -> "已批（" + r.leaveNote + "）"
+                          "rejected" -> "已驳回（" + r.leaveNote + "）"
+                          else -> "没有请假申请"
+                      }
+                      Text(st, color = if (r.leaveStatus == "pending") Orange else Color.White, fontSize = 13.sp)
+                      if (r.leaveStatus == "pending") {
+                          Spacer(Modifier.height(10.dp))
+                          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                              Button(onClick = { onLeave(true) }, modifier = Modifier.weight(1f),
+                                  colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
+                                  Text("同意", color = Color.Black, fontSize = 13.sp)
+                              }
+                              OutlinedButton(onClick = { onLeave(false) }, modifier = Modifier.weight(1f)) {
+                                  Text("不同意", color = Color.White, fontSize = 13.sp)
+                              }
+                          }
+                      }
+                  }
+                  Spacer(Modifier.height(20.dp))
+              }
+          }
+
+          @Composable
+          fun TrackCanvas(pts: List<Pair<Double, Double>>, stops: List<Stop>) {
+              Canvas(Modifier.fillMaxWidth().height(200.dp)
+                  .background(Color(0xFF111417), RoundedCornerShape(12.dp))) {
+                  if (pts.size < 2) return@Canvas
+                  val minLat = pts.minOf { it.first }
+                  val maxLat = pts.maxOf { it.first }
+                  val minLon = pts.minOf { it.second }
+                  val maxLon = pts.maxOf { it.second }
+                  val dLat = (maxLat - minLat).coerceAtLeast(1e-5)
+                  val dLon = (maxLon - minLon).coerceAtLeast(1e-5)
+                  val pad = 18f
+                  fun x(lon: Double) = pad + ((lon - minLon) / dLon).toFloat() * (size.width - pad * 2)
+                  fun y(lat: Double) = size.height - pad - ((lat - minLat) / dLat).toFloat() * (size.height - pad * 2)
+                  val path = Path()
+                  path.moveTo(x(pts[0].second), y(pts[0].first))
+                  for (p in pts.drop(1)) path.lineTo(x(p.second), y(p.first))
+                  drawPath(path, Orange, style = Stroke(width = 6f, cap = StrokeCap.Round))
+                  stops.forEach { s ->
+                      drawCircle(BlueC, radius = 9f, center = Offset(x(s.lon), y(s.lat)))
+                      drawCircle(Color.White, radius = 4f, center = Offset(x(s.lon), y(s.lat)))
+                  }
+                  drawCircle(Orange, radius = 9f, center = Offset(x(pts.last().second), y(pts.last().first)))
+              }
+          }
+
+          @Composable
+          fun LeavePage(riders: List<Rider>, msg: String, onHandle: (String, Boolean) -> Unit) {
+              val pending = riders.filter { it.leaveStatus == "pending" }
+              val done = riders.filter { it.leaveStatus == "approved" || it.leaveStatus == "rejected" }
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  Spacer(Modifier.height(8.dp))
+                  CardBox {
+                      Text("待批", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(6.dp))
+                      if (pending.isEmpty()) {
+                          Text("没有人请假", color = SubText, fontSize = 12.sp)
+                      } else {
+                          pending.forEach { r ->
+                              Column(Modifier.padding(vertical = 6.dp)) {
+                                  Text(r.name, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                  Text(r.leaveReason.ifEmpty { "没写原因" }, color = SubText, fontSize = 12.sp)
+                                  Spacer(Modifier.height(6.dp))
+                                  Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                      Button(onClick = { onHandle(r.file, true) },
+                                          colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
+                                          Text("同意", color = Color.Black, fontSize = 13.sp)
+                                      }
+                                      OutlinedButton(onClick = { onHandle(r.file, false) }) {
+                                          Text("不同意", color = Color.White, fontSize = 13.sp)
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  CardBox {
+                      Text("已处理", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(6.dp))
+                      if (done.isEmpty()) {
+                          Text("还没有处理记录", color = SubText, fontSize = 12.sp)
+                      } else {
+                          done.forEach { r ->
+                              Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                  horizontalArrangement = Arrangement.SpaceBetween) {
+                                  Text(r.name, color = Color.White, fontSize = 13.sp)
+                                  Text(if (r.leaveStatus == "approved") "已批" else "驳回",
+                                      color = if (r.leaveStatus == "approved") GreenC else RedC, fontSize = 12.sp)
+                              }
+                          }
+                      }
+                  }
+                  if (msg.isNotEmpty()) {
+                      Text(msg, color = SubText, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 20.dp))
+                  }
+                  Spacer(Modifier.height(20.dp))
+              }
+          }
+
+          @Composable
+          fun SettingsPage(ctx: android.content.Context, onSaved: () -> Unit) {
+              var token by remember { mutableStateOf(Settings.token) }
+              var repo by remember { mutableStateOf(Settings.repo) }
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  Spacer(Modifier.height(8.dp))
+                  CardBox {
+                      OutlinedTextField(token, { token = it }, label = { Text("GitHub token", fontSize = 11.sp) },
+                          modifier = Modifier.fillMaxWidth(), singleLine = true)
+                      Spacer(Modifier.height(8.dp))
+                      OutlinedTextField(repo, { repo = it }, label = { Text("仓库 owner/repo", fontSize = 11.sp) },
+                          modifier = Modifier.fillMaxWidth(), singleLine = true)
+                      Spacer(Modifier.height(12.dp))
+                      Button(onClick = {
+                          Settings.save(ctx, token.trim(), repo.trim())
+                          onSaved()
+                      }, colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
+                          Text("保存并刷新", color = Color.Black, fontSize = 13.sp)
+                      }
+                  }
+                  CardBox {
+                      Text("怎么用", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(6.dp))
+                      Text(
+                          "1. 骑手在自己的 iPhone 上填同一个 token，名字写自己的称呼，点「上报今天的数据给站长」。\n" +
+                              "2. 数据会传到仓库 riders/名字.json。这里点右上角「刷新」就能看到。\n" +
+                              "3. 请假也在这里批，骑手点「拉取站长的处理结果」就能看到。",
+                          color = SubText, fontSize = 11.sp
+                      )
+                  }
+                  CardBox {
+                      Text("token 需要 Contents 读写权限（Fine-grained token，只勾 rider 仓库）", color = SubText,
+                          fontSize = 11.sp)
+                  }
+                  Spacer(Modifier.height(20.dp))
+              }
+          }
+          K_MAIN
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: build debug apk
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DidaAdminAPK
+          path: app/build/outputs/apk/debug/app-debug.apk
