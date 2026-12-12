@@ -1560,7 +1560,7 @@ jobs:
               }
 
               /// 把手机上的状态打包成和安卓一模一样的 json
-              func snapshot(manager: LiveActivityManager) -> [String: Any] {
+              @MainActor func snapshot(manager: LiveActivityManager) -> [String: Any] {
                   let ud = UserDefaults.standard
                   let plan = PlanStore.shared
                   var j: [String: Any] = [:]
@@ -1579,7 +1579,7 @@ jobs:
                   return j
               }
 
-              func upload(manager: LiveActivityManager) {
+              @MainActor func upload(manager: LiveActivityManager) {
                   guard let url = apiURL else { message = "先填 token 和 owner/repo"; return }
                   busy = true
                   message = "上传中…"
@@ -1614,7 +1614,7 @@ jobs:
                   }
               }
 
-              func download(manager: LiveActivityManager) {
+              @MainActor func download(manager: LiveActivityManager) {
                   guard let url = apiURL else { message = "先填 token 和 owner/repo"; return }
                   busy = true
                   message = "拉取中…"
@@ -1656,7 +1656,7 @@ jobs:
                   }
               }
 
-              private func apply(remote: [String: Any], manager: LiveActivityManager) {
+              @MainActor private func apply(remote: [String: Any], manager: LiveActivityManager) {
                   let ud = UserDefaults.standard
                   if let v = remote["basePrice"] as? Double, v > 0 { ud.set(v, forKey: "basePrice") }
                   if let v = remote["perHour"] as? Double, v > 0 { ud.set(v, forKey: "ordersPerHour") }
