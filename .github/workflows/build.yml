@@ -43,7 +43,8 @@ jobs:
           cat > App/LiveActivityManager.swift <<'SWIFT_B'
           //
           //  LiveActivityManager.swift
-          //  负责灵动岛 / 锁屏实时活动的开启、刷新、结束
+          //  负责灵动岛 / 锁屏实时活动的开启、记单入账、刷新、结束
+          //  v7：金额按「真实单量」走，不再是时间推算
           //
 
           import Foundation
@@ -53,13 +54,19 @@ jobs:
           @MainActor
           final class LiveActivityManager: ObservableObject {
 
+              static let shared = LiveActivityManager()
+
               @Published private(set) var isRunning = false
+              @Published private(set) var orders: Int = UserDefaults.standard.integer(forKey: "todayOrders")
+              @Published private(set) var earned: Double = 0
 
               private var activity: Activity<RiderAttributes>?
               private var refreshTask: Task<Void, Never>?
               private var startDate = Date()
+              private var basePrice: Double = 2.5
+              private var targetIncome: Double = 180
 
-              // MARK: - 计价参数（和网页版一致的口径）
+              // MARK: - 计价口径
 
               private func hourFactor(_ date: Date) -> Double {
                   let h = Double(Calendar.current.component(.hour, from: date))
@@ -89,20 +96,9 @@ jobs:
                   }
               }
 
-              /// 逐分钟累加，和网页版算法一致
-              private func earned(from start: Date, to end: Date,
-                                  basePrice: Double, ordersPerHour: Double) -> Double {
-                  guard end > start else { return 0 }
-                  var sum = 0.0
-                  var t = start
-                  let step: TimeInterval = 60
-                  while t < end {
-                      let next = min(t.addingTimeInterval(step), end)
-                      let rate = basePrice * ordersPerHour * hourFactor(t)
-                      sum += rate * next.timeIntervalSince(t) / 3600
-                      t = next
-                  }
-                  return sum
+              /// 这一单值多少钱（起步价 × 当前时段倍率）
+              func unitPrice(at date: Date = Date()) -> Double {
+                  basePrice * hourFactor(date)
               }
 
               // MARK: - 生命周期
@@ -111,7 +107,12 @@ jobs:
                   guard #available(iOS 16.2, *) else { return }
                   guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
+                  self.basePrice = basePrice
+                  self.targetIncome = targetIncome
+                  self.earned = 0
+                  self.orders = orders
                   startDate = Date()
+
                   let attributes = RiderAttributes(startDate: startDate,
                                                    basePrice: basePrice,
                                                    ordersPerHour: ordersPerHour)
@@ -130,44 +131,53 @@ jobs:
                           pushType: nil
                       )
                       isRunning = true
-                      SilentKeeper.shared.start()   // 后台保活，保证金额能一直刷新
-                      scheduleRefresh(basePrice: basePrice, ordersPerHour: ordersPerHour, targetIncome: targetIncome)
+                      SilentKeeper.shared.start()   // 后台保活，保证点记单后岛能立刻变
+                      scheduleRefresh()
                   } catch {
                       print("开启实时活动失败: \(error)")
                   }
               }
 
-              /// 用户记单后立刻刷新一次
-              func bump(orders: Int, basePrice: Double, ordersPerHour: Double, targetIncome: Double) {
-                  Task { await push(orders: orders, basePrice: basePrice,
-                                    ordersPerHour: ordersPerHour, targetIncome: targetIncome) }
+              /// 记一单：单量 +1、金额立刻入账，灵动岛同步
+              func recordOrder() {
+                  guard isRunning else { return }
+                  orders += 1
+                  UserDefaults.standard.set(orders, forKey: "todayOrders")
+                  earned += unitPrice()
+                  Task { await push() }
               }
 
-              private func scheduleRefresh(basePrice: Double, ordersPerHour: Double, targetIncome: Double) {
+              /// 撤销一单（点错了）
+              func undoOrder() {
+                  guard isRunning, orders > 0 else { return }
+                  orders -= 1
+                  UserDefaults.standard.set(orders, forKey: "todayOrders")
+                  earned = max(0, earned - unitPrice())
+                  Task { await push() }
+              }
+
+              private func scheduleRefresh() {
                   refreshTask?.cancel()
                   refreshTask = Task { [weak self] in
                       while !Task.isCancelled {
-                          try? await Task.sleep(nanoseconds: 5 * 1_000_000_000) // 5 秒一次
+                          try? await Task.sleep(nanoseconds: 30 * 1_000_000_000) // 30 秒校准一次时段名
                           guard let self else { return }
-                          let orders = UserDefaults.standard.integer(forKey: "todayOrders")
-                          await self.push(orders: orders, basePrice: basePrice,
-                                          ordersPerHour: ordersPerHour, targetIncome: targetIncome)
+                          await self.push()
                       }
                   }
               }
 
-              private func push(orders: Int, basePrice: Double, ordersPerHour: Double, targetIncome: Double) async {
+              private func push() async {
                   guard #available(iOS 16.2, *), let activity else { return }
                   let now = Date()
                   let state = RiderAttributes.ContentState(
-                      earned: earned(from: startDate, to: now,
-                                     basePrice: basePrice, ordersPerHour: ordersPerHour),
+                      earned: earned,
                       orders: orders,
                       targetIncome: targetIncome,
                       phase: phaseName(now),
                       updatedAt: now
                   )
-                  await activity.update(.init(state: state, staleDate: now.addingTimeInterval(120)))
+                  await activity.update(.init(state: state, staleDate: now.addingTimeInterval(300)))
               }
 
               func stop() async {
@@ -255,44 +265,157 @@ jobs:
               }
           }
           SWIFT_C
+          mkdir -p $(dirname App/AppIntents.swift)
+          cat > App/AppIntents.swift <<'SWIFT_H'
+          //
+          //  AppIntents.swift
+          //  让「记一单」能从灵动岛按钮、桌面小组件、后背轻点两下、Siri 直接触发
+          //
+
+          import Foundation
+          import AppIntents
+          import ActivityKit
+
+          // MARK: - iOS 17：灵动岛 / 锁屏卡片里的按钮（不打开 App）
+
+          @available(iOS 17.0, *)
+          struct AddOrderIntent: LiveActivityIntent {
+
+              static var title: LocalizedStringResource = "记一单"
+              static var description = IntentDescription("接到一单，立刻入账并刷新灵动岛")
+
+              func perform() async throws -> some IntentResult {
+                  await MainActor.run {
+                      LiveActivityManager.shared.recordOrder()
+                  }
+                  return .result()
+              }
+          }
+
+          // MARK: - iOS 16 起：快捷指令 / 后背轻点两下 / Siri
+
+          struct RecordOrderIntent: AppIntent {
+
+              static var title: LocalizedStringResource = "记一单"
+              static var description = IntentDescription("接到一单，立刻入账并刷新灵动岛")
+              static var openAppWhenRun: Bool = false
+
+              func perform() async throws -> some IntentResult {
+                  await MainActor.run {
+                      LiveActivityManager.shared.recordOrder()
+                  }
+                  return .result()
+              }
+          }
+
+          struct UndoOrderIntent: AppIntent {
+
+              static var title: LocalizedStringResource = "撤销一单"
+              static var description = IntentDescription("点错了，把上一单退掉")
+              static var openAppWhenRun: Bool = false
+
+              func perform() async throws -> some IntentResult {
+                  await MainActor.run {
+                      LiveActivityManager.shared.undoOrder()
+                  }
+                  return .result()
+              }
+          }
+
+          // MARK: - 让 Siri / 快捷指令 App 里能直接看到这两条
+
+          struct RiderShortcuts: AppShortcutsProvider {
+
+              static var appShortcuts: [AppShortcut] {
+                  AppShortcut(
+                      intent: RecordOrderIntent(),
+                      phrases: [
+                          "用\(.applicationName)记一单",
+                          "\(.applicationName)记一单"
+                      ],
+                      shortTitle: "记一单",
+                      systemImageName: "plus.circle.fill"
+                  )
+              }
+          }
+          SWIFT_H
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
           //  ContentView.swift
-          //  控制面板：设定计价参数 → 上班 → 灵动岛 / 锁屏开始实时累计
+          //  控制面板：设定单价 → 上班 → 接到单就在灵动岛/这里点一下，金额实时累计
           //
 
           import SwiftUI
 
           struct ContentView: View {
 
-              @StateObject private var manager = LiveActivityManager()
+              @StateObject private var manager = LiveActivityManager.shared
 
               @AppStorage("basePrice")     private var basePrice: Double = 2.5
               @AppStorage("ordersPerHour")  private var ordersPerHour: Double = 6
               @AppStorage("targetIncome")   private var targetIncome: Double = 180
-              @AppStorage("todayOrders")    private var todayOrders: Int = 0
 
               private var isWorking: Bool { manager.isRunning }
 
               var body: some View {
                   NavigationStack {
                       Form {
-                          Section("计价") {
-                              numberRow("起步价（元/单）", value: $basePrice, placeholder: "2.5")
-                              numberRow("跑单效率（单/小时）", value: $ordersPerHour, placeholder: "6")
-                              numberRow("目标收入（元/天）", value: $targetIncome, placeholder: "180")
+                          Section {
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text(isWorking ? "本次应收入" : "还没上班")
+                                      .font(.footnote)
+                                      .foregroundStyle(.secondary)
+                                  Text("¥" + String(format: "%.2f", manager.earned))
+                                      .font(.system(size: 40, weight: .heavy, design: .rounded))
+                                      .monospacedDigit()
+                                      .foregroundStyle(isWorking ? .orange : .secondary)
+                                  Text("今日 \(manager.orders) 单 · 每单 ¥" + String(format: "%.2f", manager.unitPrice()))
+                                      .font(.footnote)
+                                      .foregroundStyle(.secondary)
+                              }
+                              .padding(.vertical, 6)
                           }
 
-                          Section("今天") {
-                              HStack {
-                                  Text("已跑单量")
-                                  Spacer()
-                                  Stepper("\(todayOrders) 单", value: $todayOrders, in: 0...300)
+                          Section {
+                              Button {
+                                  manager.recordOrder()
+                              } label: {
+                                  HStack {
+                                      Image(systemName: "plus.circle.fill")
+                                      Text("接到一单")
+                                          .font(.headline)
+                                      Spacer()
+                                      Text("+¥" + String(format: "%.2f", manager.unitPrice()))
+                                          .font(.headline)
+                                          .monospacedDigit()
+                                  }
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 10)
+                                  .foregroundStyle(.white)
                               }
-                              Text("按当前参数跑满 8 小时约 ¥\(Int(basePrice * ordersPerHour * 8))（未含冲单奖）")
+                              .listRowBackground(isWorking ? Color.orange : Color.gray.opacity(0.35))
+                              .disabled(!isWorking)
+
+                              Button(role: .destructive) {
+                                  manager.undoOrder()
+                              } label: {
+                                  Text("点错了 · 撤销一单")
+                                      .frame(maxWidth: .infinity)
+                              }
+                              .disabled(!isWorking || manager.orders == 0)
+                          } header: {
+                              Text("记单")
+                          } footer: {
+                              Text(isWorking
+                                   ? "锁屏和灵动岛上也能直接点「＋1 单」，不用解锁。后背轻点两下可绑定同款快捷指令。"
+                                   : "先点下面的上班，灵动岛出现后就能记单了。")
                                   .font(.footnote)
-                                  .foregroundStyle(.secondary)
+                          }
+
+                          Section("计价") {
+                              numberRow("起步价（元/单）", value: $basePrice, placeholder: "2.5")
+                              numberRow("目标收入（元/天）", value: $targetIncome, placeholder: "180")
                           }
 
                           Section {
@@ -303,7 +426,7 @@ jobs:
                                       manager.start(basePrice: basePrice,
                                                     ordersPerHour: ordersPerHour,
                                                     targetIncome: targetIncome,
-                                                    orders: todayOrders)
+                                                    orders: manager.orders)
                                   }
                               } label: {
                                   Text(isWorking ? "下班 · 收起灵动岛" : "上班 · 开灵动岛")
@@ -313,28 +436,22 @@ jobs:
                               .buttonStyle(.borderedProminent)
                               .tint(isWorking ? .gray : .orange)
                           } footer: {
-                              Text(workingTip)
+                              Text(isWorking
+                                   ? "金额按真实单量累计，点一单入一单；单次最长 8 小时，跑满要重新点一次上班。"
+                                   : "上班后灵动岛显示当前应收入，接到单点岛上的按钮就能入账。")
                                   .font(.footnote)
                           }
 
-                          Section("说明") {
-                              Text("灵动岛收起时，左边是当前应收入，右边是本次出勤时长。")
-                              Text("点开灵动岛还能看到单量、当前时段、离目标还差多少。")
-                              Text("锁屏同样显示，不用解锁就能瞄一眼。")
-                              Text("单次最长 8 小时，跑满要重新点一次上班。")
+                          Section("单价倍率") {
+                              Text("早高峰 7–9 点 ×1.35　午高峰 11–13:30 ×1.40")
+                              Text("晚高峰 17–20 点 ×1.45　夜高峰 20–22 点 ×1.20")
+                              Text("下午 13:30–17 点、22 点后 ×0.90")
                           }
                           .font(.footnote)
                           .foregroundStyle(.secondary)
                       }
                       .navigationTitle("滴答到账")
                   }
-              }
-
-              private var workingTip: String {
-                  if isWorking {
-                      return "金额每 5 秒刷新，锁屏和灵动岛同步；单次最长 8 小时，跑满需重新点一次上班。"
-                  }
-                  return "点上班后灵动岛出现胶囊，金额按起步价 × 效率 × 时段倍率自动累加。"
               }
 
               private func numberRow(_ title: String, value: Binding<Double>, placeholder: String) -> some View {
@@ -375,8 +492,7 @@ jobs:
           //
           //  RiderLiveActivity.swift
           //  灵动岛 + 锁屏实时活动界面
-          //  收起态：左 ¥金额 / 右 计时
-          //  展开态：大号金额 + 时长 + 单量 + 时段 + 目标差额 + 进度条
+          //  v7：岛里直接带「＋1 单」按钮，接单时不用解锁、不用开 App
           //
 
           import WidgetKit
@@ -429,20 +545,30 @@ jobs:
                           }
 
                           DynamicIslandExpandedRegion(.bottom) {
-                              VStack(spacing: 5) {
+                              VStack(spacing: 6) {
                                   ProgressView(value: progress(context.state))
                                       .progressViewStyle(.linear)
                                       .tint(.orange)
 
-                                  HStack(spacing: 0) {
+                                  HStack(spacing: 8) {
                                       Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.earned, 0)))
                                           .foregroundStyle(.orange.opacity(0.95))
-                                      Spacer()
-                                      Text("目标 ¥" + money0(context.state.targetIncome))
-                                          .foregroundStyle(.white.opacity(0.5))
+                                          .monospacedDigit()
+                                      Spacer(minLength: 0)
+                                      if #available(iOS 17.0, *) {
+                                          Button(intent: AddOrderIntent()) {
+                                              Text("＋1 单")
+                                                  .font(.system(size: 12, weight: .heavy))
+                                                  .foregroundStyle(.black)
+                                                  .padding(.horizontal, 12)
+                                                  .padding(.vertical, 5)
+                                                  .background(.orange, in: Capsule())
+                                          }
+                                          .buttonStyle(.plain)
+                                      }
                                   }
                                   .font(.system(size: 10, weight: .semibold))
-                                  .monospacedDigit()
+                                  .padding(.horizontal, 2)
                               }
                               .padding(.horizontal, 2)
                           }
@@ -455,15 +581,14 @@ jobs:
                               .lineLimit(1)
 
                       } compactTrailing: {
-                          Text(context.attributes.startDate, style: .timer)
-                              .font(.system(size: 12, weight: .semibold, design: .rounded))
+                          Text("\(context.state.orders)单")
+                              .font(.system(size: 12, weight: .bold, design: .rounded))
                               .monospacedDigit()
                               .foregroundStyle(.white)
-                              .frame(maxWidth: 44)
 
                       } minimal: {
-                          Text("¥" + money0(context.state.earned))
-                              .font(.system(size: 10, weight: .bold, design: .rounded))
+                          Text("\(context.state.orders)")
+                              .font(.system(size: 11, weight: .bold, design: .rounded))
                               .monospacedDigit()
                               .foregroundStyle(.orange)
                       }
@@ -496,13 +621,13 @@ jobs:
                           Spacer(minLength: 0)
 
                           VStack(alignment: .trailing, spacing: 3) {
-                              Text(context.attributes.startDate, style: .timer)
-                                  .font(.system(size: 15, weight: .bold, design: .rounded))
+                              Text("\(context.state.orders) 单")
+                                  .font(.system(size: 17, weight: .bold, design: .rounded))
                                   .monospacedDigit()
                                   .foregroundStyle(.white)
-                              Text("\(context.state.orders) 单 · \(context.state.phase)")
-                                  .font(.system(size: 11, weight: .medium))
-                                  .foregroundStyle(.white.opacity(0.6))
+                              Text("\(context.state.phase) · \(durationText)")
+                                  .font(.system(size: 10.5, weight: .medium))
+                                  .foregroundStyle(.white.opacity(0.55))
                           }
                       }
 
@@ -510,23 +635,37 @@ jobs:
                           .progressViewStyle(.linear)
                           .tint(.orange)
 
-                      HStack {
+                      HStack(spacing: 10) {
                           Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.earned, 0)))
                               .foregroundStyle(.orange.opacity(0.95))
-                          Spacer()
-                          Text("¥\(money1(context.attributes.basePrice))/单 × \(money1(context.attributes.ordersPerHour)) 单/h")
-                              .foregroundStyle(.white.opacity(0.45))
+                              .monospacedDigit()
+                          Spacer(minLength: 0)
+                          if #available(iOS 17.0, *) {
+                              Button(intent: AddOrderIntent()) {
+                                  Text("＋1 单")
+                                      .font(.system(size: 13, weight: .heavy))
+                                      .foregroundStyle(.black)
+                                      .padding(.horizontal, 14)
+                                      .padding(.vertical, 6)
+                                      .background(.orange, in: Capsule())
+                              }
+                              .buttonStyle(.plain)
+                          }
                       }
-                      .font(.system(size: 10, weight: .semibold))
-                      .monospacedDigit()
+                      .font(.system(size: 10.5, weight: .semibold))
                   }
                   .padding(14)
+              }
+
+              private var durationText: String {
+                  let s = Int(Date().timeIntervalSince(context.attributes.startDate))
+                  let h = s / 3600, m = (s % 3600) / 60
+                  return h > 0 ? "\(h)小时\(m)分" : "\(m) 分钟"
               }
           }
 
           private func money2(_ v: Double) -> String { String(format: "%.2f", v) }
           private func money1(_ v: Double) -> String { String(format: "%.1f", v) }
-          private func money0(_ v: Double) -> String { String(format: "%.0f", v) }
           SWIFT_G
           mkdir -p $(dirname project.yml)
           cat > project.yml <<'YAML_P'
@@ -578,6 +717,7 @@ jobs:
               sources:
                 - path: Widget
                 - path: App/RiderAttributes.swift
+                - path: App/AppIntents.swift
               info:
                 path: Widget/Info.plist
                 properties:
