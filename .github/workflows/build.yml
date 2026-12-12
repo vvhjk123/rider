@@ -128,6 +128,7 @@ jobs:
                           pushType: nil
                       )
                       isRunning = true
+                      SilentKeeper.shared.start()   // 后台保活，保证金额能一直刷新
                       scheduleRefresh(basePrice: basePrice, ordersPerHour: ordersPerHour, targetIncome: targetIncome)
                   } catch {
                       print("开启实时活动失败: \(error)")
@@ -144,7 +145,7 @@ jobs:
                   refreshTask?.cancel()
                   refreshTask = Task { [weak self] in
                       while !Task.isCancelled {
-                          try? await Task.sleep(nanoseconds: 20 * 1_000_000_000) // 20 秒一次
+                          try? await Task.sleep(nanoseconds: 5 * 1_000_000_000) // 5 秒一次
                           guard let self else { return }
                           let orders = UserDefaults.standard.integer(forKey: "todayOrders")
                           await self.push(orders: orders, basePrice: basePrice,
@@ -172,13 +173,88 @@ jobs:
                   refreshTask?.cancel()
                   refreshTask = nil
                   await activity.end(nil, dismissalPolicy: .immediate)
+                  SilentKeeper.shared.stop()
                   self.activity = nil
                   isRunning = false
               }
           }
           SWIFT_B
+          mkdir -p $(dirname App/SilentKeeper.swift)
+          cat > App/SilentKeeper.swift <<'SWIFT_C'
+          //
+          //  SilentKeeper.swift
+          //  循环播放一段静音音频，让 App 在后台保持运行，
+          //  这样灵动岛/锁屏的金额才能持续刷新（iOS 不会自己算钱）。
+          //
+
+          import Foundation
+          import AVFoundation
+
+          final class SilentKeeper {
+
+              static let shared = SilentKeeper()
+              private var player: AVAudioPlayer?
+
+              func start() {
+                  if let player {
+                      if !player.isPlaying { player.play() }
+                      return
+                  }
+                  do {
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                      try session.setActive(true)
+                  } catch {
+                      // 音频会话失败也不影响功能，只是后台可能被挂起
+                  }
+                  guard let data = Self.silentWAV() else { return }
+                  player = try? AVAudioPlayer(data: data)
+                  player?.numberOfLoops = -1
+                  player?.volume = 0
+                  player?.prepareToPlay()
+                  player?.play()
+              }
+
+              func stop() {
+                  player?.stop()
+                  player = nil
+              }
+
+              /// 生成 1 秒 8kHz 单声道 8bit 的静音 WAV
+              private static func silentWAV() -> Data? {
+                  let sampleRate = 8000
+                  let samples = sampleRate
+                  var d = Data()
+
+                  func le32(_ v: UInt32) {
+                      var x = v.littleEndian
+                      d.append(Data(bytes: &x, count: 4))
+                  }
+                  func le16(_ v: UInt16) {
+                      var x = v.littleEndian
+                      d.append(Data(bytes: &x, count: 2))
+                  }
+
+                  d.append(contentsOf: Array("RIFF".utf8))
+                  le32(UInt32(36 + samples))
+                  d.append(contentsOf: Array("WAVE".utf8))
+                  d.append(contentsOf: Array("fmt ".utf8))
+                  le32(16)
+                  le16(1)                                   // PCM
+                  le16(1)                                   // 单声道
+                  le32(UInt32(sampleRate))
+                  le32(UInt32(sampleRate))                  // byte rate = rate * 1 * 1
+                  le16(1)                                   // block align
+                  le16(8)                                   // 8 bit
+                  d.append(contentsOf: Array("data".utf8))
+                  le32(UInt32(samples))
+                  d.append(Data(repeating: 128, count: samples))  // 8bit 无符号静音值
+                  return d
+              }
+          }
+          SWIFT_C
           mkdir -p $(dirname App/PiPFloating.swift)
-          cat > App/PiPFloating.swift <<'SWIFT_C'
+          cat > App/PiPFloating.swift <<'SWIFT_D'
           //
           //  PiPFloating.swift
           //  画中画悬浮窗：小窗浮在任意 App 之上，实时显示应收入
@@ -540,9 +616,9 @@ jobs:
                   controller.attach(to: uiView)
               }
           }
-          SWIFT_C
+          SWIFT_D
           mkdir -p $(dirname App/ContentView.swift)
-          cat > App/ContentView.swift <<'SWIFT_D'
+          cat > App/ContentView.swift <<'SWIFT_E'
           //
           //  ContentView.swift
           //  控制面板：上班同时开灵动岛 + 画中画悬浮窗
@@ -636,7 +712,7 @@ jobs:
 
               private var workingTip: String {
                   if isWorking {
-                      return "金额每秒跳动一次。锁屏、灵动岛、悬浮小窗三处同步显示；单次最长 8 小时，跑满需重新点一次上班。"
+                      return "金额每 5 秒刷新，锁屏、灵动岛、悬浮小窗三处同步；单次最长 8 小时，跑满需重新点一次上班。"
                   }
                   return "上班后灵动岛出现胶囊，悬浮窗盖在接单 App 上。金额按起步价 × 效率 × 时段倍率逐分钟累加。"
               }
@@ -672,9 +748,9 @@ jobs:
           #Preview {
               ContentView()
           }
-          SWIFT_D
+          SWIFT_E
           mkdir -p $(dirname App/RiderIslandApp.swift)
-          cat > App/RiderIslandApp.swift <<'SWIFT_E'
+          cat > App/RiderIslandApp.swift <<'SWIFT_F'
           //
           //  RiderIslandApp.swift
           //  这是主 App 的入口文件，Widget 目录里是灵动岛的界面
@@ -690,12 +766,14 @@ jobs:
                   }
               }
           }
-          SWIFT_E
+          SWIFT_F
           mkdir -p $(dirname Widget/RiderLiveActivity.swift)
-          cat > Widget/RiderLiveActivity.swift <<'SWIFT_F'
+          cat > Widget/RiderLiveActivity.swift <<'SWIFT_G'
           //
           //  RiderLiveActivity.swift
           //  灵动岛 + 锁屏实时活动界面
+          //  收起态：左 ¥金额 / 右 计时
+          //  展开态：大号金额 + 时长 + 单量 + 时段 + 目标差额 + 进度条
           //
 
           import WidgetKit
@@ -712,77 +790,86 @@ jobs:
           struct RiderLiveActivityWidget: Widget {
               var body: some WidgetConfiguration {
                   ActivityConfiguration(for: RiderAttributes.self) { context in
-                      // 锁屏 / 通知中心样式
                       RiderLockScreenView(context: context)
-                          .activityBackgroundTint(Color.black)
+                          .activityBackgroundTint(Color(red: 0.07, green: 0.07, blue: 0.09))
                           .activitySystemActionForegroundColor(.white)
 
                   } dynamicIsland: { context in
                       DynamicIsland {
-                          // 展开态
                           DynamicIslandExpandedRegion(.leading) {
-                              HStack(spacing: 6) {
-                                  Image(systemName: "bolt.fill")
-                                      .font(.caption)
-                                      .foregroundStyle(.orange)
-                                  Text(money(context.state.earned))
-                                      .font(.system(size: 26, weight: .heavy, design: .rounded))
+                              VStack(alignment: .leading, spacing: 0) {
+                                  Text("应收入")
+                                      .font(.system(size: 10, weight: .semibold))
+                                      .foregroundStyle(.white.opacity(0.5))
+                                  Text("¥" + money2(context.state.earned))
+                                      .font(.system(size: 24, weight: .heavy, design: .rounded))
                                       .monospacedDigit()
-                                      .foregroundStyle(.white)
+                                      .foregroundStyle(.orange)
+                                      .minimumScaleFactor(0.7)
+                                      .lineLimit(1)
                               }
-                              .padding(.leading, 4)
+                              .padding(.leading, 2)
                           }
 
                           DynamicIslandExpandedRegion(.trailing) {
-                              VStack(alignment: .trailing, spacing: 2) {
+                              VStack(alignment: .trailing, spacing: 1) {
                                   Text(context.attributes.startDate, style: .timer)
-                                      .font(.callout.weight(.semibold))
+                                      .font(.system(size: 20, weight: .bold, design: .rounded))
                                       .monospacedDigit()
                                       .foregroundStyle(.white)
                                   Text("\(context.state.orders) 单 · \(context.state.phase)")
-                                      .font(.caption2)
-                                      .foregroundStyle(.white.opacity(0.6))
+                                      .font(.system(size: 10, weight: .medium))
+                                      .foregroundStyle(.white.opacity(0.55))
+                                      .lineLimit(1)
                               }
-                              .padding(.trailing, 4)
+                              .padding(.trailing, 2)
                           }
 
                           DynamicIslandExpandedRegion(.bottom) {
-                              VStack(spacing: 6) {
-                                  ProgressView(
-                                      value: min(context.state.earned / max(context.state.targetIncome, 1), 1)
-                                  )
-                                  .tint(.orange)
+                              VStack(spacing: 5) {
+                                  ProgressView(value: progress(context.state))
+                                      .progressViewStyle(.linear)
+                                      .tint(.orange)
 
-                                  HStack {
-                                      Text("目标 \(money(context.state.targetIncome))")
+                                  HStack(spacing: 0) {
+                                      Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.earned, 0)))
+                                          .foregroundStyle(.orange.opacity(0.95))
                                       Spacer()
-                                      Text("起步 \(String(format: "%.1f", context.attributes.basePrice)) 元/单")
+                                      Text("目标 ¥" + money0(context.state.targetIncome))
+                                          .foregroundStyle(.white.opacity(0.5))
                                   }
-                                  .font(.caption2)
-                                  .foregroundStyle(.white.opacity(0.55))
+                                  .font(.system(size: 10, weight: .semibold))
+                                  .monospacedDigit()
                               }
-                              .padding(.horizontal, 4)
+                              .padding(.horizontal, 2)
                           }
 
                       } compactLeading: {
-                          Text(money(context.state.earned))
-                              .font(.system(size: 13, weight: .bold, design: .rounded))
+                          Text("¥" + money1(context.state.earned))
+                              .font(.system(size: 13, weight: .heavy, design: .rounded))
                               .monospacedDigit()
                               .foregroundStyle(.orange)
+                              .lineLimit(1)
 
                       } compactTrailing: {
                           Text(context.attributes.startDate, style: .timer)
-                              .font(.system(size: 12, weight: .semibold))
+                              .font(.system(size: 12, weight: .semibold, design: .rounded))
                               .monospacedDigit()
                               .foregroundStyle(.white)
-                              .frame(maxWidth: 46)
+                              .frame(maxWidth: 44)
 
                       } minimal: {
-                          Image(systemName: "bolt.fill")
+                          Text("¥" + money0(context.state.earned))
+                              .font(.system(size: 10, weight: .bold, design: .rounded))
+                              .monospacedDigit()
                               .foregroundStyle(.orange)
                       }
                       .keylineTint(.orange)
                   }
+              }
+
+              private func progress(_ state: RiderAttributes.ContentState) -> Double {
+                  min(max(state.earned / max(state.targetIncome, 1), 0), 1)
               }
           }
 
@@ -791,43 +878,53 @@ jobs:
               let context: ActivityViewContext<RiderAttributes>
 
               var body: some View {
-                  HStack(alignment: .center, spacing: 16) {
-                      VStack(alignment: .leading, spacing: 4) {
-                          Text("当前应收入")
-                              .font(.caption2)
-                              .foregroundStyle(.white.opacity(0.55))
-                          Text("¥" + String(format: "%.3f", context.state.earned))
-                              .font(.system(size: 30, weight: .heavy, design: .rounded))
-                              .monospacedDigit()
-                              .foregroundStyle(.white)
-                          Text("起步 ¥\(String(format: "%.1f", context.attributes.basePrice))/单 × \(String(format: "%.1f", context.attributes.ordersPerHour)) 单/h")
-                              .font(.caption2)
-                              .foregroundStyle(.white.opacity(0.5))
+                  VStack(spacing: 10) {
+                      HStack(alignment: .lastTextBaseline) {
+                          VStack(alignment: .leading, spacing: 1) {
+                              Text("当前应收入")
+                                  .font(.system(size: 10, weight: .semibold))
+                                  .foregroundStyle(.white.opacity(0.5))
+                              Text("¥" + money2(context.state.earned))
+                                  .font(.system(size: 32, weight: .heavy, design: .rounded))
+                                  .monospacedDigit()
+                                  .foregroundStyle(.orange)
+                          }
+
+                          Spacer(minLength: 0)
+
+                          VStack(alignment: .trailing, spacing: 3) {
+                              Text(context.attributes.startDate, style: .timer)
+                                  .font(.system(size: 15, weight: .bold, design: .rounded))
+                                  .monospacedDigit()
+                                  .foregroundStyle(.white)
+                              Text("\(context.state.orders) 单 · \(context.state.phase)")
+                                  .font(.system(size: 11, weight: .medium))
+                                  .foregroundStyle(.white.opacity(0.6))
+                          }
                       }
 
-                      Spacer(minLength: 0)
+                      ProgressView(value: min(max(context.state.earned / max(context.state.targetIncome, 1), 0), 1))
+                          .progressViewStyle(.linear)
+                          .tint(.orange)
 
-                      VStack(alignment: .trailing, spacing: 6) {
-                          Text(context.attributes.startDate, style: .timer)
-                              .font(.system(size: 16, weight: .bold))
-                              .monospacedDigit()
-                              .foregroundStyle(.orange)
-                          Text("\(context.state.orders) 单")
-                              .font(.caption)
-                              .foregroundStyle(.white)
-                          Text(context.state.phase)
-                              .font(.caption2)
-                              .foregroundStyle(.white.opacity(0.55))
+                      HStack {
+                          Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.earned, 0)))
+                              .foregroundStyle(.orange.opacity(0.95))
+                          Spacer()
+                          Text("¥\(money1(context.attributes.basePrice))/单 × \(money1(context.attributes.ordersPerHour)) 单/h")
+                              .foregroundStyle(.white.opacity(0.45))
                       }
+                      .font(.system(size: 10, weight: .semibold))
+                      .monospacedDigit()
                   }
                   .padding(14)
               }
           }
 
-          private func money(_ value: Double) -> String {
-              value >= 100 ? String(format: "%.0f", value) : String(format: "%.1f", value)
-          }
-          SWIFT_F
+          private func money2(_ v: Double) -> String { String(format: "%.2f", v) }
+          private func money1(_ v: Double) -> String { String(format: "%.1f", v) }
+          private func money0(_ v: Double) -> String { String(format: "%.0f", v) }
+          SWIFT_G
           mkdir -p $(dirname project.yml)
           cat > project.yml <<'YAML_P'
           name: RiderIsland
