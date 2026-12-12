@@ -1429,6 +1429,11 @@ jobs:
                   NavigationStack {
                       Form {
                           Section {
+                              HStack {
+                                  Text("v8.3").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
+                                  Spacer(minLength: 0)
+                              }
                               VStack(alignment: .leading, spacing: 2) {
                                   Text(isWorking ? "预计收入" : "还没上班")
                                       .font(.footnote)
