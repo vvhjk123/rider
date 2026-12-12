@@ -5,13 +5,14 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
-    timeout-minutes: 30
+    runs-on: macos-latest
+    timeout-minutes: 40
     steps:
       - name: fetch sources
         run: |
           curl -L --fail -o src.zip "https://aka.doubaocdn.com/s/VDYCpIKLbR"
           unzip -q src.zip
+          ls
 
       - name: generate project
         run: |
