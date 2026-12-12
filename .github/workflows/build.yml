@@ -43,8 +43,7 @@ jobs:
           cat > App/LiveActivityManager.swift <<'SWIFT_B'
           //
           //  LiveActivityManager.swift
-          //  负责灵动岛 / 锁屏实时活动的开启、记单入账、刷新、结束
-          //  v7：金额按「真实单量」走，不再是时间推算
+          //  灵动岛 / 锁屏实时活动：时间在走的同时金额一直在涨，点单再按真实单价校正
           //
 
           import Foundation
@@ -58,6 +57,7 @@ jobs:
 
               @Published private(set) var isRunning = false
               @Published private(set) var orders: Int = UserDefaults.standard.integer(forKey: "todayOrders")
+              @Published private(set) var sessionOrders: Int = 0
               @Published private(set) var earned: Double = 0
               @Published private(set) var lastError: String?
               @Published private(set) var lastEvent: String = "还没上班"
@@ -67,6 +67,7 @@ jobs:
               private var refreshTask: Task<Void, Never>?
               private var startDate = Date()
               private var basePrice: Double = 2.5
+              private var ordersPerHour: Double = 6
               private var targetIncome: Double = 180
 
               // MARK: - 计价口径
@@ -104,6 +105,19 @@ jobs:
                   basePrice * hourFactor(date)
               }
 
+              /// 按时间推算的在途收入：一直在涨
+              private func timeAccrued() -> Double {
+                  let secs = max(0, Date().timeIntervalSince(startDate))
+                  return basePrice * ordersPerHour * hourFactor(Date()) * (secs / 3600.0)
+              }
+
+              /// 最终展示金额：时间推算 与 真实单量入账 取大的那个
+              private func recalc() -> Double {
+                  let byTime = timeAccrued()
+                  let byOrder = Double(sessionOrders) * unitPrice()
+                  return max(byTime, byOrder)
+              }
+
               // MARK: - 生命周期
 
               func start(basePrice: Double, ordersPerHour: Double, targetIncome: Double, orders: Int) async {
@@ -122,11 +136,12 @@ jobs:
                   for old in Activity<RiderAttributes>.activities {
                       await old.end(nil, dismissalPolicy: .immediate)
                   }
-                  activityCount = Activity<RiderAttributes>.activities.count
 
                   self.basePrice = basePrice
+                  self.ordersPerHour = ordersPerHour
                   self.targetIncome = targetIncome
                   self.earned = 0
+                  self.sessionOrders = 0
                   self.orders = orders
                   startDate = Date()
 
@@ -149,7 +164,7 @@ jobs:
                       )
                       isRunning = true
                       lastEvent = "已开启 " + timeText(Date())
-                      SilentKeeper.shared.start()   // 后台保活，保证点记单后岛能立刻变
+                      SilentKeeper.shared.start()   // 后台保活，金额才能一直涨
                       scheduleRefresh()
                   } catch {
                       lastError = "创建失败：" + String(describing: error)
@@ -157,28 +172,24 @@ jobs:
                   }
               }
 
-              private func timeText(_ d: Date) -> String {
-                  let f = DateFormatter()
-                  f.dateFormat = "HH:mm:ss"
-                  return f.string(from: d)
-              }
-
-              /// 记一单：单量 +1、金额立刻入账，灵动岛同步
+              /// 记一单：真实单量 +1，金额按真实单价校正
               func recordOrder() {
                   guard isRunning else { return }
+                  sessionOrders += 1
                   orders += 1
                   UserDefaults.standard.set(orders, forKey: "todayOrders")
-                  earned += unitPrice()
+                  earned = recalc()
                   lastEvent = "入账一单 " + timeText(Date())
                   Task { await push() }
               }
 
               /// 撤销一单（点错了）
               func undoOrder() {
-                  guard isRunning, orders > 0 else { return }
-                  orders -= 1
+                  guard isRunning, sessionOrders > 0 else { return }
+                  sessionOrders -= 1
+                  orders = max(0, orders - 1)
                   UserDefaults.standard.set(orders, forKey: "todayOrders")
-                  earned = max(0, earned - unitPrice())
+                  earned = recalc()
                   lastEvent = "撤销一单 " + timeText(Date())
                   Task { await push() }
               }
@@ -187,8 +198,9 @@ jobs:
                   refreshTask?.cancel()
                   refreshTask = Task { [weak self] in
                       while !Task.isCancelled {
-                          try? await Task.sleep(nanoseconds: 30 * 1_000_000_000) // 30 秒校准一次时段名
+                          try? await Task.sleep(nanoseconds: 3 * 1_000_000_000) // 3 秒涨一次
                           guard let self else { return }
+                          self.earned = self.recalc()
                           await self.push()
                       }
                   }
@@ -217,6 +229,12 @@ jobs:
                   self.activity = nil
                   isRunning = false
                   lastEvent = "已下班 " + timeText(Date())
+              }
+
+              private func timeText(_ d: Date) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "HH:mm:ss"
+                  return f.string(from: d)
               }
           }
           SWIFT_B
@@ -413,7 +431,7 @@ jobs:
                                       .font(.system(size: 40, weight: .heavy, design: .rounded))
                                       .monospacedDigit()
                                       .foregroundStyle(isWorking ? .orange : .secondary)
-                                  Text("今日 \(manager.orders) 单 · 每单 ¥" + String(format: "%.2f", manager.unitPrice()))
+                                  Text("本次 \(manager.sessionOrders) 单 · 今日 \(manager.orders) 单 · 每单 ¥" + String(format: "%.2f", manager.unitPrice()))
                                       .font(.footnote)
                                       .foregroundStyle(.secondary)
                               }
@@ -451,7 +469,7 @@ jobs:
                               Text("记单")
                           } footer: {
                               Text(isWorking
-                                   ? "锁屏和灵动岛上也能直接点「＋1 单」，不用解锁。后背轻点两下可绑定同款快捷指令。"
+                                   ? "金额每 3 秒自动涨一次（按效率推算的在途收入）；点「接到一单」会按真实单价校正，取两者高的那个。锁屏和灵动岛上也能直接点，不用解锁。"
                                    : "先点下面的上班，灵动岛出现后就能记单了。")
                                   .font(.footnote)
                           }
@@ -482,7 +500,7 @@ jobs:
                               .tint(isWorking ? .gray : .orange)
                           } footer: {
                               Text(isWorking
-                                   ? "金额按真实单量累计，点一单入一单；单次最长 8 小时，跑满要重新点一次上班。"
+                                   ? "时间在走、金额就在涨；记单只是把数字校正得更准。单次最长 8 小时，跑满要重新点一次上班。"
                                    : "上班后灵动岛显示当前应收入，接到单点岛上的按钮就能入账。")
                                   .font(.footnote)
                           }
