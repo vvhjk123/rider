@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 4
-                  versionName "1.3"
+                  versionCode 5
+                  versionName "1.4"
               }
 
               buildTypes {
@@ -92,7 +92,6 @@ jobs:
               implementation 'androidx.activity:activity-compose:1.8.0'
               implementation 'androidx.core:core-ktx:1.12.0'
               implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.6.2'
-              implementation 'com.google.zxing:core:3.5.2'
           }
           A_APP
           cat > app/src/main/AndroidManifest.xml <<'A_MANIFEST'
@@ -141,20 +140,35 @@ jobs:
 
           import android.content.Context
 
-          /** 站长端只存两样东西：token 和仓库 */
+          /** 全部有默认值：装上不填任何东西就能连。token 只用于批请假 */
           object Settings {
               private const val SP = "dida_admin"
+              const val DEFAULT_REPO = "vvhjk123/rider"
+
               var token: String = ""
-              var repo: String = "vvhjk123/rider"
+              var repo: String = DEFAULT_REPO
               var auto: Boolean = true
 
+              private var ctx: Context? = null
+
               fun load(c: Context) {
-                  val sp = c.getSharedPreferences(SP, Context.MODE_PRIVATE)
+                  ctx = c.applicationContext
+                  val sp = ctx!!.getSharedPreferences(SP, Context.MODE_PRIVATE)
                   token = sp.getString("token", "") ?: ""
-                  repo = sp.getString("repo", "vvhjk123/rider") ?: "vvhjk123/rider"
+                  repo = sp.getString("repo", DEFAULT_REPO) ?: DEFAULT_REPO
                   auto = sp.getBoolean("auto", true)
+                  val saved = sp.getString("names", "") ?: ""
+                  val list = saved.split("\n").filter { it.endsWith(".json") }
+                  if (list.isNotEmpty()) Api.names = list.toMutableList()
                   Api.token = token
                   Api.repo = repo
+              }
+
+              /** 文件名列表落盘，下次冷启动直接能用 */
+              fun persistNames(list: List<String>) {
+                  val c = ctx ?: return
+                  c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
+                      .putString("names", list.joinToString("\n")).apply()
               }
 
               fun setAuto(c: Context, v: Boolean) {
@@ -162,13 +176,10 @@ jobs:
                   c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit().putBoolean("auto", v).apply()
               }
 
-              fun save(c: Context, t: String, r: String) {
-                  token = t
-                  repo = r
-                  Api.token = t
-                  Api.repo = r
-                  c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
-                      .putString("token", t).putString("repo", r).apply()
+              fun saveToken(c: Context, t: String) {
+                  token = t.trim()
+                  Api.token = token
+                  c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit().putString("token", token).apply()
               }
           }
           K_SETTINGS
@@ -177,6 +188,9 @@ jobs:
 
           import android.util.Base64
           import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.async
+          import kotlinx.coroutines.awaitAll
+          import kotlinx.coroutines.coroutineScope
           import kotlinx.coroutines.withContext
           import org.json.JSONArray
           import org.json.JSONObject
@@ -212,55 +226,113 @@ jobs:
               val km: Double get() = distance / 1000.0
           }
 
+          /**
+           * 读数据不需要任何配置：仓库写死 vvhjk123/rider，公开仓库匿名可读。
+           * 文件名列表走 api.github.com（匿名限额够用，5 分钟才问一次），
+           * 内容走 raw.githubusercontent（不限流、没缓存），不通再退到 jsDelivr。
+           * token 只在"批请假"这种写操作时才需要。
+           */
           object Api {
 
               var token: String = ""
               var repo: String = "vvhjk123/rider"
 
-              private fun open(url: String, method: String = "GET"): HttpURLConnection {
+              /** riders/ 下的文件名缓存，冷启动也用上次的，不怕列表接口被限流 */
+              var names: MutableList<String> = mutableListOf()
+              private var listAt: Long = 0L
+
+              private const val BRANCH = "main"
+
+              private fun http(url: String, method: String = "GET", auth: Boolean = false): HttpURLConnection {
                   val c = URL(url).openConnection() as HttpURLConnection
                   c.requestMethod = method
-                  c.connectTimeout = 15000
-                  c.readTimeout = 25000
-                  c.setRequestProperty("Authorization", "Bearer $token")
+                  c.connectTimeout = 8000
+                  c.readTimeout = 12000
+                  c.instanceFollowRedirects = true
+                  if (auth && token.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $token")
                   c.setRequestProperty("Accept", "application/vnd.github+json")
                   c.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                  c.setRequestProperty("User-Agent", "DidaAdmin")
                   return c
               }
 
-              private fun read(c: HttpURLConnection): String {
+              private fun body(c: HttpURLConnection): String {
                   val s = if (c.responseCode in 200..299) c.inputStream else c.errorStream
-                  return BufferedReader(InputStreamReader(s)).readText()
+                  return if (s == null) "" else BufferedReader(InputStreamReader(s)).use { it.readText() }
               }
 
-              /** 列出 riders/ 下所有骑手，并逐个读内容 */
-              suspend fun listRiders(): List<Rider> = withContext(Dispatchers.IO) {
-                  val dirUrl = "https://api.github.com/repos/$repo/contents/riders"
-                  val c = open(dirUrl)
-                  val body = read(c)
-                  val code = c.responseCode
-                  if (code == 404) return@withContext emptyList()
-                  if (code == 401) throw Exception("token 无效或过期")
-                  if (code == 403) throw Exception("没权限（token 要有 Contents 读取权限）")
-                  if (code !in 200..299) throw Exception("读取名单失败：HTTP $code")
-                  val arr = JSONArray(body)
-                  val out = mutableListOf<Rider>()
-                  for (i in 0 until arr.length()) {
-                      val item = arr.optJSONObject(i) ?: continue
-                      val fileName = item.optString("name")
-                      if (!fileName.endsWith(".json")) continue
+              /** 只刷文件名，5 分钟内不重复请求；失败就沿用旧缓存 */
+              private fun refreshNames() {
+                  val now = System.currentTimeMillis()
+                  if (names.isNotEmpty() && now - listAt < 5 * 60 * 1000L) return
+                  try {
+                      val c = http("https://api.github.com/repos/$repo/contents/riders", auth = true)
+                      val text = body(c)
+                      if (c.responseCode in 200..299) {
+                          val arr = JSONArray(text)
+                          val list = mutableListOf<String>()
+                          for (i in 0 until arr.length()) {
+                              val n = arr.optJSONObject(i)?.optString("name") ?: ""
+                              if (n.endsWith(".json")) list.add(n)
+                          }
+                          if (list.isNotEmpty()) {
+                              names = list
+                              listAt = now
+                              Settings.persistNames(list)
+                          }
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              /** 单个骑手文件：raw → jsDelivr → 带 token 的 API，三路兜底 */
+              private fun fetchFile(file: String): String? {
+                  val urls = listOf(
+                      "https://raw.githubusercontent.com/$repo/$BRANCH/riders/$file",
+                      "https://cdn.jsdelivr.net/gh/$repo@$BRANCH/riders/$file"
+                  )
+                  for (u in urls) {
                       try {
-                          val fc = open("https://api.github.com/repos/$repo/contents/riders/$fileName")
-                          val fbody = read(fc)
-                          if (fc.responseCode !in 200..299) continue
-                          val fo = JSONObject(fbody)
-                          val content = fo.optString("content").replace("\n", "")
-                          val raw = String(Base64.decode(content, Base64.DEFAULT))
-                          out.add(parse(fileName, JSONObject(raw)))
+                          val c = http(u)
+                          val t = body(c)
+                          if (c.responseCode in 200..299 && t.trimStart().startsWith("{")) return t
                       } catch (_: Exception) {
                       }
                   }
-                  out.sortedByDescending { it.earned }
+                  if (token.isNotEmpty()) {
+                      try {
+                          val c = http("https://api.github.com/repos/$repo/contents/riders/$file", auth = true)
+                          val t = body(c)
+                          if (c.responseCode in 200..299) {
+                              val content = JSONObject(t).optString("content").replace("\n", "")
+                              val raw = String(Base64.decode(content, Base64.DEFAULT))
+                              if (raw.trimStart().startsWith("{")) return raw
+                          }
+                      } catch (_: Exception) {
+                      }
+                  }
+                  return null
+              }
+
+              /** 并发拉所有人，一个失败不影响别人 */
+              suspend fun listRiders(): List<Rider> = withContext(Dispatchers.IO) {
+                  refreshNames()
+                  val files = names.toList()
+                  if (files.isEmpty()) throw Exception("还没找到骑手名单，等一下下")
+                  val list = coroutineScope {
+                      files.take(50).map { f ->
+                          async(Dispatchers.IO) {
+                              val t = fetchFile(f)
+                              if (t == null) null else try {
+                                  parse(f, JSONObject(t))
+                              } catch (_: Exception) {
+                                  null
+                              }
+                          }
+                      }.awaitAll()
+                  }.filterNotNull()
+                  if (list.isEmpty()) throw Exception("网络被拦了，读不到 riders 里的文件")
+                  list.sortedByDescending { it.earned }
               }
 
               private fun parse(file: String, j: JSONObject): Rider {
@@ -298,13 +370,14 @@ jobs:
                   )
               }
 
-              /** 批准或驳回某个骑手的请假 */
+              /** 批准或驳回某个骑手的请假（写操作，必须 token） */
               suspend fun approve(file: String, approved: Boolean, note: String): String = withContext(Dispatchers.IO) {
+                  if (token.isEmpty()) return@withContext "批请假要先在「设置」里填一次 token"
                   val url = "https://api.github.com/repos/$repo/contents/riders/$file"
-                  val c = open(url)
-                  val body = read(c)
+                  val c = http(url, auth = true)
+                  val t = body(c)
                   if (c.responseCode != 200) return@withContext "读不到这个骑手：HTTP ${c.responseCode}"
-                  val fo = JSONObject(body)
+                  val fo = JSONObject(t)
                   val sha = fo.optString("sha")
                   val content = fo.optString("content").replace("\n", "")
                   val j = JSONObject(String(Base64.decode(content, Base64.DEFAULT)))
@@ -319,7 +392,7 @@ jobs:
                   payload.put("content", Base64.encodeToString(j.toString(2).toByteArray(), Base64.NO_WRAP))
                   if (sha.isNotEmpty()) payload.put("sha", sha)
 
-                  val pc = open(url, "PUT")
+                  val pc = http(url, "PUT", auth = true)
                   pc.doOutput = true
                   pc.setRequestProperty("Content-Type", "application/json")
                   pc.outputStream.write(payload.toString().toByteArray())
@@ -388,19 +461,17 @@ jobs:
                   started = true
                   scope.launch {
                       while (isActive) {
-                          if (Settings.token.isNotEmpty()) {
-                              Feed.busy = true
-                              try {
-                                  val list = Api.listRiders()
-                                  Feed.riders = list
-                                  Feed.lastAt = System.currentTimeMillis()
-                                  Feed.error = ""
-                              } catch (e: Exception) {
-                                  Feed.error = e.message ?: "连不上"
-                              }
-                              Feed.busy = false
-                              withContext(Dispatchers.Main) { refreshNotification() }
+                          Feed.busy = true
+                          try {
+                              val list = Api.listRiders()
+                              Feed.riders = list
+                              Feed.lastAt = System.currentTimeMillis()
+                              Feed.error = ""
+                          } catch (e: Exception) {
+                              Feed.error = e.message ?: "连不上"
                           }
+                          Feed.busy = false
+                          withContext(Dispatchers.Main) { refreshNotification() }
                           delay(10_000)
                       }
                   }
@@ -425,8 +496,8 @@ jobs:
                   val today = Feed.riders.sumOf { it.earned }
                   val title = if (Feed.error.isNotEmpty()) "⚠︎ 连接断了：" + Feed.error
                   else "● 在线 $online 人 · 今日 ¥" + String.format("%.0f", today)
-                  val text = if (Feed.error.isNotEmpty()) "点开看看，或在设置里检查 token"
-                  else "${Feed.riders.size} 个骑手 · 每 10 秒自动刷新"
+                  val text = if (Feed.error.isNotEmpty()) "还会自动重试，不用管它"
+                  else "已连接 · ${Feed.riders.size} 个骑手 · 每 10 秒自动刷新"
                   return NotificationCompat.Builder(this, "dida_admin_live")
                       .setContentTitle(title)
                       .setContentText(text)
@@ -459,7 +530,6 @@ jobs:
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.setContent
           import androidx.compose.foundation.Canvas
-          import androidx.compose.foundation.Image
           import androidx.compose.foundation.background
           import androidx.compose.foundation.clickable
           import androidx.compose.foundation.layout.*
@@ -476,12 +546,7 @@ jobs:
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.graphics.Path
           import androidx.compose.ui.graphics.StrokeCap
-          import androidx.compose.ui.graphics.asImageBitmap
           import androidx.compose.ui.graphics.drawscope.Stroke
-          import android.graphics.Bitmap
-          import com.google.zxing.BarcodeFormat
-          import com.google.zxing.EncodeHintType
-          import com.google.zxing.qrcode.QRCodeWriter
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.text.style.TextOverflow
@@ -534,10 +599,6 @@ jobs:
               var nowSec by remember { mutableStateOf(0L) }
 
               fun refresh(silent: Boolean = false) {
-                  if (Api.token.isEmpty()) {
-                      if (!silent) msg = "先去「设置」填 GitHub token"
-                      return
-                  }
                   scope.launch {
                       if (!silent) loading = true
                       try {
@@ -936,21 +997,19 @@ jobs:
           @Composable
           fun SettingsPage(ctx: android.content.Context, onSaved: () -> Unit, onAutoChange: (Boolean) -> Unit) {
               var token by remember { mutableStateOf(Settings.token) }
-              var repo by remember { mutableStateOf(Settings.repo) }
-              var who by remember { mutableStateOf("") }
-              var qr by remember { mutableStateOf<Bitmap?>(null) }
               var autoOn by remember { mutableStateOf(Settings.auto) }
               Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                   Spacer(Modifier.height(8.dp))
                   CardBox {
-                      OutlinedTextField(token, { token = it }, label = { Text("GitHub token", fontSize = 11.sp) },
-                          modifier = Modifier.fillMaxWidth(), singleLine = true)
-                      Spacer(Modifier.height(8.dp))
-                      OutlinedTextField(repo, { repo = it }, label = { Text("仓库 owner/repo", fontSize = 11.sp) },
-                          modifier = Modifier.fillMaxWidth(), singleLine = true)
+                      Text("连接状态", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(4.dp))
+                      Text(if (Feed.error.isEmpty()) "● 已连接" else "○ 正在重连", color = if (Feed.error.isEmpty()) GreenC else RedC,
+                          fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                      Spacer(Modifier.height(4.dp))
+                      Text("仓库 " + Settings.repo + " · 不用填任何东西，打开就在连", color = SubText, fontSize = 11.sp)
                       Spacer(Modifier.height(10.dp))
                       Row(verticalAlignment = Alignment.CenterVertically) {
-                          Text("实时刷新（每 10 秒）", color = Color.White, fontSize = 13.sp,
+                          Text("后台一直连（每 10 秒）", color = Color.White, fontSize = 13.sp,
                               modifier = Modifier.weight(1f))
                           Switch(checked = autoOn, onCheckedChange = {
                               autoOn = it
@@ -958,46 +1017,29 @@ jobs:
                               onAutoChange(it)
                           })
                       }
-                      Spacer(Modifier.height(12.dp))
-                      Button(onClick = {
-                          Settings.save(ctx, token.trim(), repo.trim())
-                          onSaved()
-                      }, colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
-                          Text("保存并刷新", color = Color.Black, fontSize = 13.sp)
-                      }
                   }
                   CardBox {
-                      Text("给骑手生成绑定码", color = SubText, fontSize = 12.sp)
-                      Text("骑手用 iPhone 扫一下，仓库、token、名字就都填好了，不用手打", color = SubText,
+                      Text("批请假要 token", color = SubText, fontSize = 12.sp)
+                      Text("看数据不用 token。只有「同意 / 不同意」要写回仓库，才需要填一次。", color = SubText,
                           fontSize = 11.sp)
-                      Spacer(Modifier.height(10.dp))
-                      OutlinedTextField(who, { who = it }, label = { Text("这个码给谁（可不填）", fontSize = 11.sp) },
-                          modifier = Modifier.fillMaxWidth(), singleLine = true)
                       Spacer(Modifier.height(8.dp))
+                      OutlinedTextField(token, { token = it }, label = { Text("GitHub token（可留空）", fontSize = 11.sp) },
+                          modifier = Modifier.fillMaxWidth(), singleLine = true)
+                      Spacer(Modifier.height(10.dp))
                       Button(onClick = {
-                          Settings.save(ctx, token.trim(), repo.trim())
-                          qr = makeQr(repo.trim(), token.trim(), who.trim())
+                          Settings.saveToken(ctx, token)
+                          onSaved()
                       }, colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
-                          Text("生成二维码", color = Color.Black, fontSize = 13.sp)
-                      }
-                      qr?.let { bmp ->
-                          Spacer(Modifier.height(12.dp))
-                          Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                              Image(bitmap = bmp.asImageBitmap(), contentDescription = "绑定码",
-                                  modifier = Modifier.size(240.dp).background(Color.White, RoundedCornerShape(12.dp))
-                                      .padding(8.dp))
-                          }
-                          Spacer(Modifier.height(8.dp))
-                          Text("这张码里有 token，只给自家骑手扫，别发群里", color = RedC, fontSize = 11.sp)
+                          Text("保存", color = Color.Black, fontSize = 13.sp)
                       }
                   }
                   CardBox {
                       Text("怎么用", color = SubText, fontSize = 12.sp)
                       Spacer(Modifier.height(6.dp))
                       Text(
-                          "1. 骑手装 iPhone 版，点「扫站长的绑定码」对准上面这张图。\n" +
-                              "2. 骑手点「上报今天的数据给站长」。\n" +
-                              "3. 你回这里点右上角「刷新」，就有人了。请假也在这里批。",
+                          "1. 骑手在 iPhone 上点「上报今天的数据给站长」。\n" +
+                              "2. 这里每 10 秒自己拉一次，不用点刷新。\n" +
+                              "3. 有请假的话，点「同意」就写回去了。",
                           color = SubText, fontSize = 11.sp
                       )
                   }
@@ -1005,29 +1047,6 @@ jobs:
               }
           }
 
-          /** 把仓库 / token / 名字编成二维码里的绑定链接 */
-          fun makeQr(repo: String, token: String, name: String): Bitmap? {
-              if (repo.isEmpty() || token.isEmpty()) return null
-              val text = "dida://join?repo=" + enc(repo) + "&token=" + enc(token) +
-                  (if (name.isEmpty()) "" else "&name=" + enc(name))
-              return try {
-                  val size = 600
-                  val hints = mapOf(EncodeHintType.MARGIN to 1, EncodeHintType.CHARACTER_SET to "UTF-8")
-                  val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
-                  val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-                  for (x in 0 until size) {
-                      for (y in 0 until size) {
-                          bmp.setPixel(x, y, if (matrix.get(x, y)) android.graphics.Color.BLACK
-                          else android.graphics.Color.WHITE)
-                      }
-                  }
-                  bmp
-              } catch (e: Exception) {
-                  null
-              }
-          }
-
-          fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
           K_MAIN
 
       - uses: gradle/actions/setup-gradle@v3
