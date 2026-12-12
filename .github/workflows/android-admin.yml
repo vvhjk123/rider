@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 2
-                  versionName "1.1"
+                  versionCode 3
+                  versionName "1.2"
               }
 
               buildTypes {
@@ -138,13 +138,20 @@ jobs:
               private const val SP = "dida_admin"
               var token: String = ""
               var repo: String = "vvhjk123/rider"
+              var auto: Boolean = true
 
               fun load(c: Context) {
                   val sp = c.getSharedPreferences(SP, Context.MODE_PRIVATE)
                   token = sp.getString("token", "") ?: ""
                   repo = sp.getString("repo", "vvhjk123/rider") ?: "vvhjk123/rider"
+                  auto = sp.getBoolean("auto", true)
                   Api.token = token
                   Api.repo = repo
+              }
+
+              fun setAuto(c: Context, v: Boolean) {
+                  auto = v
+                  c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit().putBoolean("auto", v).apply()
               }
 
               fun save(c: Context, t: String, r: String) {
@@ -348,6 +355,7 @@ jobs:
           import androidx.compose.ui.text.style.TextOverflow
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
+          import kotlinx.coroutines.delay
           import kotlinx.coroutines.launch
 
           val Orange = Color(0xFFFF8A1F)
@@ -379,22 +387,30 @@ jobs:
               var msg by remember { mutableStateOf("") }
               var tab by remember { mutableStateOf(0) }
               var selected by remember { mutableStateOf<Rider?>(null) }
+              var lastAt by remember { mutableStateOf(0L) }
+              var autoErr by remember { mutableStateOf("") }
+              var auto by remember { mutableStateOf(Settings.auto) }
+              var nowSec by remember { mutableStateOf(0L) }
 
-              fun refresh() {
+              fun refresh(silent: Boolean = false) {
                   if (Api.token.isEmpty()) {
-                      msg = "先去「设置」填 GitHub token"
+                      if (!silent) msg = "先去「设置」填 GitHub token"
                       return
                   }
                   scope.launch {
-                      loading = true
-                      msg = ""
+                      if (!silent) loading = true
                       try {
                           val list = Api.listRiders()
                           riders.clear()
                           riders.addAll(list)
-                          if (list.isEmpty()) msg = " riders/ 里还没有人上报"
+                          lastAt = System.currentTimeMillis()
+                          autoErr = ""
+                          if (list.isEmpty()) msg = " riders/ 里还没有人上报" else if (!silent) msg = ""
+                          val cur = selected
+                          if (cur != null) selected = list.firstOrNull { it.file == cur.file }
                       } catch (e: Exception) {
-                          msg = e.message ?: "加载失败"
+                          autoErr = e.message ?: "加载失败"
+                          if (!silent) msg = autoErr
                       }
                       loading = false
                   }
@@ -410,6 +426,20 @@ jobs:
               }
 
               LaunchedEffect(Unit) { refresh() }
+
+              LaunchedEffect(auto) {
+                  while (true) {
+                      delay(1000)
+                      nowSec = System.currentTimeMillis()
+                  }
+              }
+
+              LaunchedEffect(auto) {
+                  while (true) {
+                      delay(if (auto) 10_000 else 600_000)
+                      if (auto) refresh(silent = true)
+                  }
+              }
 
               val detail = selected
               Column(Modifier.fillMaxSize().background(BgDark)) {
@@ -427,8 +457,20 @@ jobs:
                           Text(if (detail == null) "看谁在线、谁跑够、谁请假" else "一个人的今天",
                               color = SubText, fontSize = 11.sp)
                       }
-                      Text(if (loading) "刷新中…" else "刷新", color = Orange, fontSize = 13.sp,
-                          modifier = Modifier.clickable { refresh() }.padding(8.dp))
+                      Column(horizontalAlignment = Alignment.End,
+                          modifier = Modifier.clickable { refresh() }.padding(8.dp)) {
+                          Text(if (loading) "刷新中…" else "刷新", color = Orange, fontSize = 13.sp)
+                          val gap = if (lastAt == 0L) 0 else ((nowSec - lastAt) / 1000).toInt()
+                          val live = auto && autoErr.isEmpty() && gap in 0..30
+                          Text(
+                              if (autoErr.isNotEmpty()) "连接断了"
+                              else if (!auto) "手动刷新"
+                              else if (lastAt == 0L) "连接中…"
+                              else (if (live) "● 实时 · " else "○ ") + gap + " 秒前",
+                              color = if (autoErr.isNotEmpty()) RedC else if (live) GreenC else SubText,
+                              fontSize = 10.sp
+                          )
+                      }
                   }
 
                   Box(Modifier.weight(1f)) {
@@ -437,7 +479,7 @@ jobs:
                           tab == 0 -> OverviewPage(riders, msg) { selected = it }
                           tab == 1 -> RidersPage(riders, msg) { selected = it }
                           tab == 2 -> LeavePage(riders, msg) { file, ok -> handle(file, ok) }
-                          else -> SettingsPage(ctx) { refresh() }
+                          else -> SettingsPage(ctx, onSaved = { refresh() }, onAutoChange = { v -> auto = v })
                       }
                   }
 
@@ -747,11 +789,12 @@ jobs:
           }
 
           @Composable
-          fun SettingsPage(ctx: android.content.Context, onSaved: () -> Unit) {
+          fun SettingsPage(ctx: android.content.Context, onSaved: () -> Unit, onAutoChange: (Boolean) -> Unit) {
               var token by remember { mutableStateOf(Settings.token) }
               var repo by remember { mutableStateOf(Settings.repo) }
               var who by remember { mutableStateOf("") }
               var qr by remember { mutableStateOf<Bitmap?>(null) }
+              var autoOn by remember { mutableStateOf(Settings.auto) }
               Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                   Spacer(Modifier.height(8.dp))
                   CardBox {
@@ -760,6 +803,16 @@ jobs:
                       Spacer(Modifier.height(8.dp))
                       OutlinedTextField(repo, { repo = it }, label = { Text("仓库 owner/repo", fontSize = 11.sp) },
                           modifier = Modifier.fillMaxWidth(), singleLine = true)
+                      Spacer(Modifier.height(10.dp))
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text("实时刷新（每 10 秒）", color = Color.White, fontSize = 13.sp,
+                              modifier = Modifier.weight(1f))
+                          Switch(checked = autoOn, onCheckedChange = {
+                              autoOn = it
+                              Settings.setAuto(ctx, it)
+                              onAutoChange(it)
+                          })
+                      }
                       Spacer(Modifier.height(12.dp))
                       Button(onClick = {
                           Settings.save(ctx, token.trim(), repo.trim())
