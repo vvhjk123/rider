@@ -208,6 +208,15 @@ jobs:
                   Task { await push() }
               }
 
+              /// 从云端同步后重新读一遍本机数字
+              func reloadFromDisk() {
+                  let ud = UserDefaults.standard
+                  orders = ud.integer(forKey: "todayOrders")
+                  sessionOrders = ud.integer(forKey: "sync.sessionOrders")
+                  earned = recalc()
+                  Task { await push() }
+              }
+
               /// 打开 App 时立刻对齐一次
               func refreshNow() {
                   guard isRunning else { return }
@@ -1078,6 +1087,14 @@ jobs:
 
               func resetPool() { pool = 0; save() }
 
+              /// 从云端 json 盖下来（和安卓端共用一份数据）
+              func applyRemote(pool newPool: Double, bills newBills: [Bill], wishes newWishes: [Wish]) {
+                  if !newBills.isEmpty { bills = newBills }
+                  if !newWishes.isEmpty { wishes = newWishes }
+                  pool = newPool
+                  save()
+              }
+
               // MARK: - 存盘
 
               private static func key(_ d: Date) -> String {
@@ -1503,6 +1520,188 @@ jobs:
               }
           }
           SWIFT_N
+          mkdir -p $(dirname App/SyncRemote.swift)
+          cat > App/SyncRemote.swift <<'SWIFT_O'
+          //
+          //  SyncRemote.swift
+          //  和安卓端互通：两端读写同仓库里的 dida-data.json。
+          //  谁点上传就覆盖，另一端点拉取就拿到。需要自己在 GitHub 建一个 personal token。
+          //
+
+          import Foundation
+          import Combine
+
+          final class SyncRemote: ObservableObject {
+
+              static let shared = SyncRemote()
+              static let fileName = "dida-data.json"
+
+              @Published var token: String = UserDefaults.standard.string(forKey: "gh.token") ?? "" {
+                  didSet { UserDefaults.standard.set(token, forKey: "gh.token") }
+              }
+              @Published var repo: String = UserDefaults.standard.string(forKey: "gh.repo") ?? "vvhjk123/rider" {
+                  didSet { UserDefaults.standard.set(repo, forKey: "gh.repo") }
+              }
+              @Published private(set) var busy = false
+              @Published private(set) var message = "还没同步过"
+
+              private init() {}
+
+              private var apiURL: URL? {
+                  let r = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+                  guard r.contains("/"), !token.isEmpty else { return nil }
+                  return URL(string: "https://api.github.com/repos/\(r)/contents/\(Self.fileName)")
+              }
+
+              private var headers: [String: String] {
+                  ["Authorization": "Bearer \(token)",
+                   "Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28"]
+              }
+
+              /// 把手机上的状态打包成和安卓一模一样的 json
+              func snapshot(manager: LiveActivityManager) -> [String: Any] {
+                  let ud = UserDefaults.standard
+                  let plan = PlanStore.shared
+                  var j: [String: Any] = [:]
+                  j["app"] = "dida"
+                  j["updatedAt"] = Int(Date().timeIntervalSince1970 * 1000)
+                  j["basePrice"] = ud.double(forKey: "basePrice") > 0 ? ud.double(forKey: "basePrice") : 2.5
+                  j["perHour"] = ud.double(forKey: "ordersPerHour") > 0 ? ud.double(forKey: "ordersPerHour") : 6.0
+                  j["target"] = ud.double(forKey: "targetIncome") > 0 ? ud.double(forKey: "targetIncome") : 180.0
+                  j["todayOrders"] = manager.orders
+                  j["sessionOrders"] = manager.sessionOrders
+                  j["earned"] = (manager.earned * 100).rounded() / 100
+                  j["booked"] = (manager.booked * 100).rounded() / 100
+                  j["pool"] = (plan.pool * 100).rounded() / 100
+                  j["bills"] = plan.bills.map { ["name": $0.name, "amount": $0.amount, "day": $0.day] }
+                  j["wishes"] = plan.wishes.map { ["name": $0.name, "price": $0.price] }
+                  return j
+              }
+
+              func upload(manager: LiveActivityManager) {
+                  guard let url = apiURL else { message = "先填 token 和 owner/repo"; return }
+                  busy = true
+                  message = "上传中…"
+                  let body = snapshot(manager: manager)
+                  Task {
+                      do {
+                          let sha = try await currentSha(url: url)
+                          var payload: [String: Any] = [
+                              "message": "sync from ios \(Date().description)",
+                              "content": Data(try JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted])).base64EncodedString()
+                          ]
+                          if let sha = sha { payload["sha"] = sha }
+                          var req = URLRequest(url: url)
+                          req.httpMethod = "PUT"
+                          req.timeoutInterval = 20
+                          for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                          req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+                          let (_, resp) = try await URLSession.shared.data(for: req)
+                          let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                          await MainActor.run {
+                              self.busy = false
+                              self.message = (200...299).contains(code)
+                                  ? "已上传到云端（\(Self.fileName)）"
+                                  : "上传失败：HTTP \(code)"
+                          }
+                      } catch {
+                          await MainActor.run {
+                              self.busy = false
+                              self.message = "上传失败：\(error.localizedDescription)"
+                          }
+                      }
+                  }
+              }
+
+              func download(manager: LiveActivityManager) {
+                  guard let url = apiURL else { message = "先填 token 和 owner/repo"; return }
+                  busy = true
+                  message = "拉取中…"
+                  Task {
+                      do {
+                          var req = URLRequest(url: url)
+                          req.timeoutInterval = 20
+                          for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                          let (data, resp) = try await URLSession.shared.data(for: req)
+                          let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                          guard (200...299).contains(code) else {
+                              await MainActor.run {
+                                  self.busy = false
+                                  self.message = code == 404 ? "云端还没有这份数据，先在任一端上传一次" : "拉取失败：HTTP \(code)"
+                              }
+                              return
+                          }
+                          guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                                let content = obj["content"] as? String,
+                                let raw = Data(base64Encoded: content.replacingOccurrences(of: "\n", with: ""), options: .ignoreUnknownCharacters),
+                                let remote = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+                              await MainActor.run {
+                                  self.busy = false
+                                  self.message = "云端文件解析失败"
+                              }
+                              return
+                          }
+                          await MainActor.run {
+                              self.apply(remote: remote, manager: manager)
+                              self.busy = false
+                              self.message = "已从云端拉取并生效"
+                          }
+                      } catch {
+                          await MainActor.run {
+                              self.busy = false
+                              self.message = "拉取失败：\(error.localizedDescription)"
+                          }
+                      }
+                  }
+              }
+
+              private func apply(remote: [String: Any], manager: LiveActivityManager) {
+                  let ud = UserDefaults.standard
+                  if let v = remote["basePrice"] as? Double, v > 0 { ud.set(v, forKey: "basePrice") }
+                  if let v = remote["perHour"] as? Double, v > 0 { ud.set(v, forKey: "ordersPerHour") }
+                  if let v = remote["target"] as? Double, v > 0 { ud.set(v, forKey: "targetIncome") }
+                  if let n = remote["todayOrders"] as? Int { ud.set(n, forKey: "todayOrders") }
+                  if let n = remote["sessionOrders"] as? Int { ud.set(n, forKey: "sync.sessionOrders") }
+
+                  var bills: [Bill] = []
+                  if let arr = remote["bills"] as? [[String: Any]] {
+                      for o in arr {
+                          let name = (o["name"] as? String) ?? ""
+                          let amount = (o["amount"] as? Double) ?? 0
+                          if !name.isEmpty && amount > 0 {
+                              bills.append(Bill(name: name, amount: amount, day: (o["day"] as? Int) ?? 1))
+                          }
+                      }
+                  }
+                  var wishes: [Wish] = []
+                  if let arr = remote["wishes"] as? [[String: Any]] {
+                      for o in arr {
+                          let name = (o["name"] as? String) ?? ""
+                          let price = (o["price"] as? Double) ?? 0
+                          if !name.isEmpty && price > 0 {
+                              wishes.append(Wish(name: name, price: price, priority: wishes.count + 1))
+                          }
+                      }
+                  }
+                  let pool = (remote["pool"] as? Double) ?? PlanStore.shared.pool
+                  PlanStore.shared.applyRemote(pool: pool, bills: bills, wishes: wishes)
+                  manager.reloadFromDisk()
+              }
+
+              private func currentSha(url: URL) async throws -> String? {
+                  var req = URLRequest(url: url)
+                  req.timeoutInterval = 20
+                  for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                  let (data, resp) = try await URLSession.shared.data(for: req)
+                  let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                  guard code == 200,
+                        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                        let sha = obj["sha"] as? String else { return nil }
+                  return sha
+              }
+          }
+          SWIFT_O
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -1526,6 +1725,7 @@ jobs:
               @StateObject private var track = TrackStore.shared
               @StateObject private var plan = PlanStore.shared
               @StateObject private var cfg = ConfigCenter.shared
+              @StateObject private var sync = SyncRemote.shared
 
               private var isWorking: Bool { manager.isRunning }
 
@@ -1534,7 +1734,7 @@ jobs:
                       Form {
                           Section {
                               HStack {
-                                  Text("v8.3").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("v8.6 · 两端互通").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                                   Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
                                   Spacer(minLength: 0)
                               }
@@ -1742,6 +1942,41 @@ jobs:
                               Text("云端配置")
                           } footer: {
                               Text("起步价、每小时单量、目标收入、各时段倍率都存在 GitHub 上的一份 json 里。改数字不用重装 App，点一下同步就生效。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              TextField("GitHub token（ghp_…）", text: $sync.token)
+                                  .textInputAutocapitalization(.never)
+                                  .autocorrectionDisabled()
+                              TextField("仓库 owner/repo", text: $sync.repo)
+                                  .textInputAutocapitalization(.never)
+                                  .autocorrectionDisabled()
+                              Button {
+                                  sync.upload(manager: manager)
+                              } label: {
+                                  HStack {
+                                      Text("上传到云端")
+                                      Spacer()
+                                      if sync.busy { ProgressView() }
+                                  }
+                              }
+                              Button {
+                                  sync.download(manager: manager)
+                              } label: {
+                                  Text("从云端拉取")
+                              }
+                              HStack {
+                                  Text("状态")
+                                  Spacer()
+                                  Text(sync.message)
+                                      .font(.caption)
+                                      .foregroundStyle(.secondary)
+                              }
+                          } header: {
+                              Text("和安卓互通")
+                          } footer: {
+                              Text("安卓版和这里读写同一份 dida-data.json：单量、已入账、可支配池、每月开销、心愿清单都能对上。轨迹只留在各自手机上，不上传。")
                                   .font(.footnote)
                           }
 
