@@ -119,6 +119,11 @@ jobs:
                   return basePrice * ordersPerHour * hourFactor(Date()) * (secs / 3600.0)
               }
 
+              /// 这次上班已经在线多少秒（上报给站长用）
+              var onlineSeconds: Int {
+                  isRunning ? max(0, Int(Date().timeIntervalSince(startDate))) : 0
+              }
+
               /// 已入账：真实单量 × 起步价
               private func bookedNow() -> Double {
                   Double(sessionOrders) * basePrice
@@ -1524,17 +1529,18 @@ jobs:
           cat > App/SyncRemote.swift <<'SWIFT_O'
           //
           //  SyncRemote.swift
-          //  和安卓端互通：两端读写同仓库里的 dida-data.json。
-          //  谁点上传就覆盖，另一端点拉取就拿到。需要自己在 GitHub 建一个 personal token。
+          //  骑手端 → 站长端：把自己这一天的状态上传到仓库 riders/<昵称>.json。
+          //  站长在安卓端「滴答站长」里能看到所有人的单量、收入、轨迹、停留，并能批请假。
           //
 
           import Foundation
           import Combine
+          import CoreLocation
 
           final class SyncRemote: ObservableObject {
 
               static let shared = SyncRemote()
-              static let fileName = "dida-data.json"
+              static let folder = "riders"
 
               @Published var token: String = UserDefaults.standard.string(forKey: "gh.token") ?? "" {
                   didSet { UserDefaults.standard.set(token, forKey: "gh.token") }
@@ -1542,15 +1548,27 @@ jobs:
               @Published var repo: String = UserDefaults.standard.string(forKey: "gh.repo") ?? "vvhjk123/rider" {
                   didSet { UserDefaults.standard.set(repo, forKey: "gh.repo") }
               }
+              @Published var riderName: String = UserDefaults.standard.string(forKey: "riderName") ?? "" {
+                  didSet { UserDefaults.standard.set(riderName, forKey: "riderName") }
+              }
               @Published private(set) var busy = false
-              @Published private(set) var message = "还没同步过"
+              @Published private(set) var message = "还没上报过"
+              @Published private(set) var leaveStatus = UserDefaults.standard.string(forKey: "leave.status") ?? ""
+              @Published private(set) var leaveNote = UserDefaults.standard.string(forKey: "leave.note") ?? ""
 
               private init() {}
+
+              var safeName: String {
+                  let n = riderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                  if n.isEmpty { return "骑手1" }
+                  let bad = CharacterSet(charactersIn: "/\\:*?\"<>| ")
+                  return n.components(separatedBy: bad).joined(separator: "_")
+              }
 
               private var apiURL: URL? {
                   let r = repo.trimmingCharacters(in: .whitespacesAndNewlines)
                   guard r.contains("/"), !token.isEmpty else { return nil }
-                  return URL(string: "https://api.github.com/repos/\(r)/contents/\(Self.fileName)")
+                  return URL(string: "https://api.github.com/repos/\(r)/contents/\(Self.folder)/\(safeName).json")
               }
 
               private var headers: [String: String] {
@@ -1559,61 +1577,92 @@ jobs:
                    "X-GitHub-Api-Version": "2022-11-28"]
               }
 
-              /// 把手机上的状态打包成和安卓一模一样的 json
-              @MainActor func snapshot(manager: LiveActivityManager) -> [String: Any] {
+              /// 打包成站长端能读的 json
+              @MainActor func snapshot(manager: LiveActivityManager, track: TrackStore) -> [String: Any] {
                   let ud = UserDefaults.standard
                   let plan = PlanStore.shared
                   var j: [String: Any] = [:]
                   j["app"] = "dida"
+                  j["role"] = "rider"
+                  j["name"] = safeName
                   j["updatedAt"] = Int(Date().timeIntervalSince1970 * 1000)
                   j["basePrice"] = ud.double(forKey: "basePrice") > 0 ? ud.double(forKey: "basePrice") : 2.5
                   j["perHour"] = ud.double(forKey: "ordersPerHour") > 0 ? ud.double(forKey: "ordersPerHour") : 6.0
                   j["target"] = ud.double(forKey: "targetIncome") > 0 ? ud.double(forKey: "targetIncome") : 180.0
+                  j["running"] = manager.isRunning
                   j["todayOrders"] = manager.orders
                   j["sessionOrders"] = manager.sessionOrders
                   j["earned"] = (manager.earned * 100).rounded() / 100
                   j["booked"] = (manager.booked * 100).rounded() / 100
+                  j["onlineSeconds"] = manager.onlineSeconds
                   j["pool"] = (plan.pool * 100).rounded() / 100
                   j["bills"] = plan.bills.map { ["name": $0.name, "amount": $0.amount, "day": $0.day] }
                   j["wishes"] = plan.wishes.map { ["name": $0.name, "price": $0.price] }
+
+                  var leave: [String: Any] = [:]
+                  leave["status"] = ud.string(forKey: "leave.status") ?? ""
+                  leave["reason"] = ud.string(forKey: "leave.reason") ?? ""
+                  leave["note"] = ud.string(forKey: "leave.note") ?? ""
+                  j["leave"] = leave
+
+                  j["distance"] = Int(track.distance)
+                  j["stops"] = track.stops.map {
+                      ["lat": $0.lat, "lon": $0.lon,
+                       "start": Int($0.start.timeIntervalSince1970),
+                       "end": Int($0.end.timeIntervalSince1970)]
+                  }
+                  // 轨迹点太多，抽稀到最多 300 个，站长端画图够用
+                  let pts = track.points
+                  let step = max(1, pts.count / 300)
+                  var sampled: [[Double]] = []
+                  var i = 0
+                  while i < pts.count {
+                      sampled.append([pts[i].latitude, pts[i].longitude])
+                      i += step
+                  }
+                  if let last = pts.last, sampled.last?.first != last.latitude {
+                      sampled.append([last.latitude, last.longitude])
+                  }
+                  j["points"] = sampled
                   return j
               }
 
-              @MainActor func upload(manager: LiveActivityManager) {
+              @MainActor func upload(manager: LiveActivityManager, track: TrackStore) {
                   guard let url = apiURL else { message = "先填 token 和 owner/repo"; return }
+                  if riderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                      message = "先在上面填自己的名字（站长按名字认人）"
+                      return
+                  }
                   busy = true
-                  message = "上传中…"
-                  let body = snapshot(manager: manager)
+                  message = "上报中…"
+                  let body = snapshot(manager: manager, track: track)
                   Task {
                       do {
-                          let sha = try await currentSha(url: url)
+                          let sha = try await self.currentSha(url: url)
                           var payload: [String: Any] = [
-                              "message": "sync from ios \(Date().description)",
+                              "message": "rider \(self.safeName) \(Date().description)",
                               "content": Data(try JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted])).base64EncodedString()
                           ]
                           if let sha = sha { payload["sha"] = sha }
                           var req = URLRequest(url: url)
                           req.httpMethod = "PUT"
-                          req.timeoutInterval = 20
-                          for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                          req.timeoutInterval = 25
+                          for (k, v) in self.headers { req.setValue(v, forHTTPHeaderField: k) }
                           req.httpBody = try JSONSerialization.data(withJSONObject: payload)
                           let (_, resp) = try await URLSession.shared.data(for: req)
                           let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                          await MainActor.run {
-                              self.busy = false
-                              self.message = (200...299).contains(code)
-                                  ? "已上传到云端（\(Self.fileName)）"
-                                  : "上传失败：HTTP \(code)"
-                          }
+                          self.busy = false
+                          self.message = (200...299).contains(code)
+                              ? "已上报给站长（\(self.safeName)）"
+                              : "上报失败：HTTP \(code)（token 要有 Contents 写权限）"
                       } catch {
-                          await MainActor.run {
-                              self.busy = false
-                              self.message = "上传失败：\(error.localizedDescription)"
-                          }
+                          self.busy = false
+                          self.message = "上报失败：\(error.localizedDescription)"
                       }
                   }
               }
 
+              /// 主要用来拉站长的审批结果
               @MainActor func download(manager: LiveActivityManager) {
                   guard let url = apiURL else { message = "先填 token 和 owner/repo"; return }
                   busy = true
@@ -1621,77 +1670,43 @@ jobs:
                   Task {
                       do {
                           var req = URLRequest(url: url)
-                          req.timeoutInterval = 20
-                          for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                          req.timeoutInterval = 25
+                          for (k, v) in self.headers { req.setValue(v, forHTTPHeaderField: k) }
                           let (data, resp) = try await URLSession.shared.data(for: req)
                           let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                           guard (200...299).contains(code) else {
-                              await MainActor.run {
-                                  self.busy = false
-                                  self.message = code == 404 ? "云端还没有这份数据，先在任一端上传一次" : "拉取失败：HTTP \(code)"
-                              }
+                              self.busy = false
+                              self.message = code == 404 ? "云端还没有你的记录，先上报一次" : "拉取失败：HTTP \(code)"
                               return
                           }
                           guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                                 let content = obj["content"] as? String,
                                 let raw = Data(base64Encoded: content.replacingOccurrences(of: "\n", with: ""), options: .ignoreUnknownCharacters),
                                 let remote = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
-                              await MainActor.run {
-                                  self.busy = false
-                                  self.message = "云端文件解析失败"
-                              }
+                              self.busy = false
+                              self.message = "云端文件解析失败"
                               return
                           }
-                          await MainActor.run {
-                              self.apply(remote: remote, manager: manager)
-                              self.busy = false
-                              self.message = "已从云端拉取并生效"
+                          let ud = UserDefaults.standard
+                          if let leave = remote["leave"] as? [String: Any] {
+                              let st = (leave["status"] as? String) ?? ""
+                              ud.set(st, forKey: "leave.status")
+                              ud.set((leave["note"] as? String) ?? "", forKey: "leave.note")
+                              self.leaveStatus = st
+                              self.leaveNote = (leave["note"] as? String) ?? ""
                           }
+                          self.busy = false
+                          self.message = "已拉取站长的处理结果"
                       } catch {
-                          await MainActor.run {
-                              self.busy = false
-                              self.message = "拉取失败：\(error.localizedDescription)"
-                          }
+                          self.busy = false
+                          self.message = "拉取失败：\(error.localizedDescription)"
                       }
                   }
               }
 
-              @MainActor private func apply(remote: [String: Any], manager: LiveActivityManager) {
-                  let ud = UserDefaults.standard
-                  if let v = remote["basePrice"] as? Double, v > 0 { ud.set(v, forKey: "basePrice") }
-                  if let v = remote["perHour"] as? Double, v > 0 { ud.set(v, forKey: "ordersPerHour") }
-                  if let v = remote["target"] as? Double, v > 0 { ud.set(v, forKey: "targetIncome") }
-                  if let n = remote["todayOrders"] as? Int { ud.set(n, forKey: "todayOrders") }
-                  if let n = remote["sessionOrders"] as? Int { ud.set(n, forKey: "sync.sessionOrders") }
-
-                  var bills: [Bill] = []
-                  if let arr = remote["bills"] as? [[String: Any]] {
-                      for o in arr {
-                          let name = (o["name"] as? String) ?? ""
-                          let amount = (o["amount"] as? Double) ?? 0
-                          if !name.isEmpty && amount > 0 {
-                              bills.append(Bill(name: name, amount: amount, day: (o["day"] as? Int) ?? 1))
-                          }
-                      }
-                  }
-                  var wishes: [Wish] = []
-                  if let arr = remote["wishes"] as? [[String: Any]] {
-                      for o in arr {
-                          let name = (o["name"] as? String) ?? ""
-                          let price = (o["price"] as? Double) ?? 0
-                          if !name.isEmpty && price > 0 {
-                              wishes.append(Wish(name: name, price: price, priority: wishes.count + 1))
-                          }
-                      }
-                  }
-                  let pool = (remote["pool"] as? Double) ?? PlanStore.shared.pool
-                  PlanStore.shared.applyRemote(pool: pool, bills: bills, wishes: wishes)
-                  manager.reloadFromDisk()
-              }
-
-              private func currentSha(url: URL) async throws -> String? {
+              @MainActor private func currentSha(url: URL) async throws -> String? {
                   var req = URLRequest(url: url)
-                  req.timeoutInterval = 20
+                  req.timeoutInterval = 25
                   for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
                   let (data, resp) = try await URLSession.shared.data(for: req)
                   let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -1699,6 +1714,25 @@ jobs:
                         let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                         let sha = obj["sha"] as? String else { return nil }
                   return sha
+              }
+
+              /// 点一下就是向站长请假，站长在安卓端批
+              @MainActor func requestLeave(_ reason: String, manager: LiveActivityManager, track: TrackStore) {
+                  UserDefaults.standard.set("pending", forKey: "leave.status")
+                  UserDefaults.standard.set(reason, forKey: "leave.reason")
+                  leaveStatus = "pending"
+                  leaveNote = ""
+                  upload(manager: manager, track: track)
+                  message = "请假已发出，等站长批"
+              }
+
+              var leaveText: String {
+                  switch leaveStatus {
+                  case "approved": return "站长已批"
+                  case "rejected": return "站长没批" + (leaveNote.isEmpty ? "" : "：\(leaveNote)")
+                  case "pending": return "等站长批"
+                  default: return "没申请过请假"
+                  }
               }
           }
           SWIFT_O
@@ -1734,7 +1768,7 @@ jobs:
                       Form {
                           Section {
                               HStack {
-                                  Text("v8.6 · 两端互通").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("v8.7 · 上报站长").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                                   Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
                                   Spacer(minLength: 0)
                               }
@@ -1946,17 +1980,18 @@ jobs:
                           }
 
                           Section {
-                              TextField("GitHub token（ghp_…）", text: $sync.token)
+                              TextField("我的名字（站长按这个认人）", text: $sync.riderName)
+                              TextField("GitHub token（github_pat_…）", text: $sync.token)
                                   .textInputAutocapitalization(.never)
                                   .autocorrectionDisabled()
                               TextField("仓库 owner/repo", text: $sync.repo)
                                   .textInputAutocapitalization(.never)
                                   .autocorrectionDisabled()
                               Button {
-                                  sync.upload(manager: manager)
+                                  sync.upload(manager: manager, track: track)
                               } label: {
                                   HStack {
-                                      Text("上传到云端")
+                                      Text("上报今天的数据给站长")
                                       Spacer()
                                       if sync.busy { ProgressView() }
                                   }
@@ -1964,7 +1999,20 @@ jobs:
                               Button {
                                   sync.download(manager: manager)
                               } label: {
-                                  Text("从云端拉取")
+                                  Text("拉取站长的处理结果")
+                              }
+                              Button {
+                                  sync.requestLeave("明天有事，想请一天", manager: manager, track: track)
+                              } label: {
+                                  Text("向站长请假（明天）")
+                              }
+                              HStack {
+                                  Text("请假")
+                                  Spacer()
+                                  Text(sync.leaveText)
+                                      .font(.caption)
+                                      .foregroundStyle(sync.leaveStatus == "approved" ? Color.green
+                                                       : (sync.leaveStatus == "rejected" ? Color.red : Color.secondary))
                               }
                               HStack {
                                   Text("状态")
@@ -1974,9 +2022,9 @@ jobs:
                                       .foregroundStyle(.secondary)
                               }
                           } header: {
-                              Text("和安卓互通")
+                              Text("上报给站长")
                           } footer: {
-                              Text("安卓版和这里读写同一份 dida-data.json：单量、已入账、可支配池、每月开销、心愿清单都能对上。轨迹只留在各自手机上，不上传。")
+                              Text("点上报，今天跑了多少单、挣了多少、走的路线、在哪停了几分钟都会传到 riders/名字.json；站长在安卓「滴答站长」里就能看到。请假由站长那边批，点「拉取」看结果。")
                                   .font(.footnote)
                           }
 
