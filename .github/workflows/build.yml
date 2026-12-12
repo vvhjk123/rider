@@ -424,6 +424,106 @@ jobs:
           }
           #endif
           SWIFT_H
+          mkdir -p $(dirname App/KeepAlive.swift)
+          cat > App/KeepAlive.swift <<'SWIFT_I'
+          //
+          //  KeepAlive.swift
+          //  两条“让 App 留在后台”的路子：
+          //  1) 音频（SilentKeeper，另有文件）—— 省电，但会被别的 App 的播报打断；
+          //  2) 定位（本文件的 LocationKeeper）—— 稳，代价是耗电和一次“始终允许”的授权。
+          //
+
+          import Foundation
+          import CoreLocation
+          import AVFoundation
+
+          /// 定位常驻：只要开着，系统会持续唤醒 App，灵动岛就能一直刷新
+          final class LocationKeeper: NSObject, ObservableObject, CLLocationManagerDelegate {
+
+              static let shared = LocationKeeper()
+
+              @Published private(set) var isRunning = false
+              @Published private(set) var statusText = "未开启"
+
+              private let manager = CLLocationManager()
+
+              override init() {
+                  super.init()
+                  manager.delegate = self
+                  manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+                  manager.distanceFilter = 50
+                  manager.pausesLocationUpdatesAutomatically = false
+              }
+
+              func start() {
+                  manager.requestAlwaysAuthorization()
+                  manager.allowsBackgroundLocationUpdates = true
+                  manager.startUpdatingLocation()
+                  isRunning = true
+                  updateStatus()
+              }
+
+              func stop() {
+                  manager.stopUpdatingLocation()
+                  isRunning = false
+                  updateStatus()
+              }
+
+              private func updateStatus() {
+                  switch manager.authorizationStatus {
+                  case .authorizedAlways: statusText = "定位常驻 · 已授权"
+                  case .authorizedWhenInUse: statusText = "仅使用期间 · 退到后台会停（建议改成“始终”）"
+                  case .denied: statusText = "定位被拒绝，去设置里打开"
+                  case .notDetermined: statusText = "等你在弹窗里点允许"
+                  default: statusText = "定位不可用"
+                  }
+              }
+
+              func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+                  updateStatus()
+                  if isRunning, manager.authorizationStatus == .authorizedAlways
+                      || manager.authorizationStatus == .authorizedWhenInUse {
+                      manager.startUpdatingLocation()
+                  }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+                  // 只为保活，不记录轨迹
+              }
+
+              func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+                  // 忽略，保活失败也不影响前台
+              }
+          }
+
+          /// 音频保活：被打断（美团、蜂鸟的语音播报）后自动续上
+          final class AudioKeepAlive {
+
+              static let shared = AudioKeepAlive()
+              private var observers: [NSObjectProtocol] = []
+
+              func attachObservers() {
+                  guard observers.isEmpty else { return }
+                  let center = NotificationCenter.default
+                  observers.append(center.addObserver(
+                      forName: AVAudioSession.interruptionNotification,
+                      object: nil, queue: .main) { note in
+                          guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                                let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                          if type == .ended {
+                              // 别人播报完了，把自己的音频续上
+                              try? AVAudioSession.sharedInstance().setActive(true)
+                              SilentKeeper.shared.start()
+                          }
+                      })
+                  observers.append(center.addObserver(
+                      forName: AVAudioSession.mediaServicesWereResetNotification,
+                      object: nil, queue: .main) { _ in
+                          SilentKeeper.shared.start()
+                      })
+              }
+          }
+          SWIFT_I
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -440,6 +540,8 @@ jobs:
               @AppStorage("basePrice")     private var basePrice: Double = 2.5
               @AppStorage("ordersPerHour")  private var ordersPerHour: Double = 6
               @AppStorage("targetIncome")   private var targetIncome: Double = 180
+              @AppStorage("deepKeepAlive")  private var deepKeepAlive: Bool = false
+              @StateObject private var loc = LocationKeeper.shared
 
               private var isWorking: Bool { manager.isRunning }
 
@@ -495,6 +597,25 @@ jobs:
                               Text(isWorking
                                    ? "点一次入账 \(String(format: "%.2f", manager.unitPrice())) 元，进「已入账」；上面的预计收入按效率自己在涨，两个数分开算。锁屏和灵动岛也能直接点，不用解锁。"
                                    : "先点下面的上班，灵动岛出现后就能记单了。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              Toggle(isOn: $deepKeepAlive) {
+                                  VStack(alignment: .leading, spacing: 2) {
+                                      Text("深度保活（定位常驻）")
+                                      Text(loc.statusText)
+                                          .font(.caption)
+                                          .foregroundStyle(.secondary)
+                                  }
+                              }
+                              .onChange(of: deepKeepAlive) { on in
+                                  if on { loc.start() } else { loc.stop() }
+                              }
+                          } header: {
+                              Text("后台")
+                          } footer: {
+                              Text("开着灵动岛的金额才能在后台一直涨，代价是耗电略高、要允许一次定位。安卓那种“白名单保活”iOS 没有，这已经是最接近的办法。")
                                   .font(.footnote)
                           }
 
@@ -564,7 +685,10 @@ jobs:
                           .foregroundStyle(.secondary)
                       }
                       .navigationTitle("滴答到账")
-                      .onAppear { manager.refreshNow() }
+                      .onAppear {
+                          manager.refreshNow()
+                          if deepKeepAlive && !loc.isRunning { loc.start() }
+                      }
                   }
               }
 
@@ -826,6 +950,9 @@ jobs:
                   NSSupportsLiveActivitiesFrequentUpdates: true
                   UIBackgroundModes:
                     - audio
+                    - location
+                  NSLocationWhenInUseUsageDescription: 用来让跑单计时在后台也继续走，不记录、不上传你的位置。
+                  NSLocationAlwaysAndWhenInUseUsageDescription: 用来让跑单计时在后台也继续走，不记录、不上传你的位置。
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.example.rider.island
