@@ -1536,6 +1536,7 @@ jobs:
           import Foundation
           import Combine
           import CoreLocation
+          import UIKit
 
           final class SyncRemote: ObservableObject {
 
@@ -1716,6 +1717,41 @@ jobs:
                   return sha
               }
 
+              /// 扫站长给的绑定码，一次把仓库 / token / 名字写进来
+              @discardableResult
+              func applyCode(_ code: String) -> String {
+                  let text = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                  var repoV = "", tokenV = "", nameV = ""
+                  if let comps = URLComponents(string: text), let items = comps.queryItems {
+                      for it in items {
+                          switch it.name {
+                          case "repo": repoV = it.value ?? ""
+                          case "token": tokenV = it.value ?? ""
+                          case "name": nameV = it.value ?? ""
+                          default: break
+                          }
+                      }
+                  } else if let d = text.data(using: .utf8),
+                            let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                      repoV = (obj["repo"] as? String) ?? ""
+                      tokenV = (obj["token"] as? String) ?? ""
+                      nameV = (obj["name"] as? String) ?? ""
+                  }
+                  guard !repoV.isEmpty || !tokenV.isEmpty else {
+                      message = "这不是有效的绑定码"
+                      return message
+                  }
+                  if !repoV.isEmpty { repo = repoV }
+                  if !tokenV.isEmpty { token = tokenV }
+                  if !nameV.isEmpty {
+                      riderName = nameV
+                  } else if riderName.isEmpty {
+                      riderName = UIDevice.current.name
+                  }
+                  message = "绑定成功：" + safeName + "，点上报就能让站长看到"
+                  return message
+              }
+
               /// 点一下就是向站长请假，站长在安卓端批
               @MainActor func requestLeave(_ reason: String, manager: LiveActivityManager, track: TrackStore) {
                   UserDefaults.standard.set("pending", forKey: "leave.status")
@@ -1736,6 +1772,112 @@ jobs:
               }
           }
           SWIFT_O
+          mkdir -p $(dirname App/ScanView.swift)
+          cat > App/ScanView.swift <<'SWIFT_Q'
+          //
+          //  ScanView.swift
+          //  扫站长的绑定码：一扫就把仓库、token、名字填好，不用手打。
+          //
+
+          import SwiftUI
+          import AVFoundation
+          import UIKit
+
+          struct ScannerView: UIViewControllerRepresentable {
+
+              var onResult: (String) -> Void
+              var onClose: () -> Void
+
+              func makeUIViewController(context: Context) -> ScannerVC {
+                  let vc = ScannerVC()
+                  vc.onResult = onResult
+                  vc.onClose = onClose
+                  return vc
+              }
+
+              func updateUIViewController(_ uiViewController: ScannerVC, context: Context) {}
+          }
+
+          final class ScannerVC: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+
+              var onResult: ((String) -> Void)?
+              var onClose: (() -> Void)?
+
+              private let session = AVCaptureSession()
+              private var preview: AVCaptureVideoPreviewLayer?
+              private var done = false
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.backgroundColor = .black
+                  setupCamera()
+                  addOverlay()
+              }
+
+              private func setupCamera() {
+                  guard let device = AVCaptureDevice.default(for: .video),
+                        let input = try? AVCaptureDeviceInput(device: device),
+                        session.canAddInput(input) else { return }
+                  session.addInput(input)
+
+                  let output = AVCaptureMetadataOutput()
+                  guard session.canAddOutput(output) else { return }
+                  session.addOutput(output)
+                  output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+                  output.metadataObjectTypes = [.qr]
+
+                  let layer = AVCaptureVideoPreviewLayer(session: session)
+                  layer.frame = view.bounds
+                  layer.videoGravity = .resizeAspectFill
+                  view.layer.addSublayer(layer)
+                  preview = layer
+
+                  DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                      self?.session.startRunning()
+                  }
+              }
+
+              private func addOverlay() {
+                  let label = UILabel()
+                  label.text = "对准站长的绑定码"
+                  label.textColor = .white
+                  label.font = .systemFont(ofSize: 15, weight: .medium)
+                  label.translatesAutoresizingMaskIntoConstraints = false
+                  view.addSubview(label)
+                  NSLayoutConstraint.activate([
+                      label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                      label.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -90)
+                  ])
+
+                  let close = UIButton(type: .system)
+                  close.setTitle("关闭", for: .normal)
+                  close.setTitleColor(.white, for: .normal)
+                  close.translatesAutoresizingMaskIntoConstraints = false
+                  close.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
+                  view.addSubview(close)
+                  NSLayoutConstraint.activate([
+                      close.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+                      close.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18)
+                  ])
+              }
+
+              @objc private func closeTapped() {
+                  session.stopRunning()
+                  onClose?()
+              }
+
+              func metadataOutput(_ output: AVCaptureMetadataOutput,
+                                  didOutput metadataObjects: [AVMetadataObject],
+                                  from connection: AVCaptureConnection) {
+                  guard !done,
+                        let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+                        let code = obj.stringValue else { return }
+                  done = true
+                  session.stopRunning()
+                  onResult?(code)
+              }
+          }
+          SWIFT_Q
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -1760,6 +1902,7 @@ jobs:
               @StateObject private var plan = PlanStore.shared
               @StateObject private var cfg = ConfigCenter.shared
               @StateObject private var sync = SyncRemote.shared
+              @State private var scanning = false
 
               private var isWorking: Bool { manager.isRunning }
 
@@ -1768,7 +1911,7 @@ jobs:
                       Form {
                           Section {
                               HStack {
-                                  Text("v8.7 · 上报站长").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("v8.8 · 扫码绑定").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                                   Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
                                   Spacer(minLength: 0)
                               }
@@ -1980,6 +2123,15 @@ jobs:
                           }
 
                           Section {
+                              Button {
+                                  scanning = true
+                              } label: {
+                                  HStack {
+                                      Text("扫站长的绑定码（不用手打）")
+                                      Spacer()
+                                      Image(systemName: "qrcode.viewfinder")
+                                  }
+                              }
                               TextField("我的名字（站长按这个认人）", text: $sync.riderName)
                               TextField("GitHub token（github_pat_…）", text: $sync.token)
                                   .textInputAutocapitalization(.never)
@@ -2103,6 +2255,12 @@ jobs:
                           .foregroundStyle(.secondary)
                       }
                       .navigationTitle("滴答到账")
+                      .sheet(isPresented: $scanning) {
+                          ScannerView(onResult: { code in
+                              sync.applyCode(code)
+                              scanning = false
+                          }, onClose: { scanning = false })
+                      }
                       .onAppear {
                           cfg.sync()
                           manager.refreshNow()
@@ -2394,6 +2552,11 @@ jobs:
                     - location
                   NSLocationWhenInUseUsageDescription: 用来在后台记录今天的跑单轨迹、让计时继续走。只存在这台手机上，不上传。
                   NSLocationAlwaysAndWhenInUseUsageDescription: 用来在后台记录今天的跑单轨迹、让计时继续走。只存在这台手机上，不上传。
+                  NSCameraUsageDescription: 只用来扫站长给的绑定码，不拍照、不录像。
+                  CFBundleURLTypes:
+                    - CFBundleURLName: dida
+                      CFBundleURLSchemes:
+                        - dida
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.example.rider.island
