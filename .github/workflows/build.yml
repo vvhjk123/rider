@@ -64,6 +64,7 @@ jobs:
               @Published private(set) var lastError: String?
               @Published private(set) var lastEvent: String = "还没上班"
               @Published private(set) var activityCount: Int = 0
+              @Published private(set) var lastPushAt: Date?
 
               private var activity: Activity<RiderAttributes>?
               private var refreshTask: Task<Void, Never>?
@@ -170,7 +171,9 @@ jobs:
                       )
                       isRunning = true
                       lastEvent = "已开启 " + timeText(Date())
-                      SilentKeeper.shared.start()   // 后台保活，金额才能一直涨
+                      SilentKeeper.shared.start()        // ① 静音音频保活
+                      AudioKeepAlive.shared.attachObservers()
+                      LocationKeeper.shared.start()      // ② 定位保活（弹窗选“使用App时允许”，再去设置改“始终”）
                       scheduleRefresh()
                   } catch {
                       lastError = "创建失败：" + String(describing: error)
@@ -232,6 +235,7 @@ jobs:
                   )
                   await activity.update(.init(state: state, staleDate: now.addingTimeInterval(900)))
                   activityCount = Activity<RiderAttributes>.activities.count
+                  lastPushAt = now
               }
 
               func stop() async {
@@ -444,6 +448,10 @@ jobs:
 
               @Published private(set) var isRunning = false
               @Published private(set) var statusText = "未开启"
+              /// 只给了“使用 App 时允许”，后台会停
+              var needAlwaysHint: Bool {
+                  manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .denied
+              }
 
               private let manager = CLLocationManager()
 
@@ -461,6 +469,10 @@ jobs:
                   manager.startUpdatingLocation()
                   isRunning = true
                   updateStatus()
+                  // 没定位权限时给个默认值，别让后台更新直接崩
+                  if manager.authorizationStatus == .notDetermined {
+                      manager.requestWhenInUseAuthorization()
+                  }
               }
 
               func stop() {
@@ -532,6 +544,7 @@ jobs:
           //
 
           import SwiftUI
+          import UIKit
 
           struct ContentView: View {
 
@@ -540,7 +553,8 @@ jobs:
               @AppStorage("basePrice")     private var basePrice: Double = 2.5
               @AppStorage("ordersPerHour")  private var ordersPerHour: Double = 6
               @AppStorage("targetIncome")   private var targetIncome: Double = 180
-              @AppStorage("deepKeepAlive")  private var deepKeepAlive: Bool = false
+              @AppStorage("deepKeepAlive")  private var deepKeepAlive: Bool = true
+              @Environment(\.scenePhase) private var scenePhase
               @StateObject private var loc = LocationKeeper.shared
 
               private var isWorking: Bool { manager.isRunning }
@@ -550,14 +564,15 @@ jobs:
                       Form {
                           Section {
                               VStack(alignment: .leading, spacing: 2) {
-                                  Text(isWorking ? "本次已入账" : "还没上班")
+                                  Text(isWorking ? "预计收入" : "还没上班")
                                       .font(.footnote)
                                       .foregroundStyle(.secondary)
-                                  Text("¥" + String(format: "%.2f", manager.booked))
-                                      .font(.system(size: 40, weight: .heavy, design: .rounded))
+                                  Text("¥" + String(format: "%.2f", manager.earned))
+                                      .font(.system(size: 44, weight: .heavy, design: .rounded))
                                       .monospacedDigit()
                                       .foregroundStyle(isWorking ? .orange : .secondary)
-                                  Text("预计 ¥" + String(format: "%.2f", manager.earned) + " · 本次 \(manager.sessionOrders) 单 · 今日 \(manager.orders) 单")
+                                  Text("已入账 ¥" + String(format: "%.2f", manager.booked)
+                                       + " · 本次 \(manager.sessionOrders) 单 · 今日 \(manager.orders) 单")
                                       .font(.footnote)
                                       .foregroundStyle(.secondary)
                               }
@@ -612,10 +627,26 @@ jobs:
                               .onChange(of: deepKeepAlive) { on in
                                   if on { loc.start() } else { loc.stop() }
                               }
+
+                              if loc.needAlwaysHint {
+                                  Button {
+                                      openAppSettings()
+                                  } label: {
+                                      HStack {
+                                          Image(systemName: "exclamationmark.triangle.fill")
+                                          Text("定位还没设成「始终」→ 去设置")
+                                              .font(.subheadline.weight(.semibold))
+                                          Spacer()
+                                          Image(systemName: "chevron.right")
+                                              .font(.caption)
+                                      }
+                                      .foregroundStyle(.red)
+                                  }
+                              }
                           } header: {
                               Text("后台")
                           } footer: {
-                              Text("开着灵动岛的金额才能在后台一直涨，代价是耗电略高、要允许一次定位。安卓那种“白名单保活”iOS 没有，这已经是最接近的办法。")
+                              Text("灵动岛的钱只有 App 在后台活着时才会涨。这里两条命：定位常驻 + 静音音频。定位必须在设置里选「始终」，只选“使用 App 时允许”一锁屏就停。")
                                   .font(.footnote)
                           }
 
@@ -663,6 +694,15 @@ jobs:
                                   Text(manager.lastEvent)
                                       .foregroundStyle(.secondary)
                               }
+                              HStack {
+                                  Text("最后刷新")
+                                  Spacer()
+                                  TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                      Text(pushAgoText)
+                                          .monospacedDigit()
+                                          .foregroundStyle(pushAgoColor)
+                                  }
+                              }
                               if let err = manager.lastError {
                                   Text(err)
                                       .font(.footnote)
@@ -689,6 +729,28 @@ jobs:
                           manager.refreshNow()
                           if deepKeepAlive && !loc.isRunning { loc.start() }
                       }
+                      .onChange(of: scenePhase) { phase in
+                          if phase == .active { manager.refreshNow() }
+                      }
+                  }
+              }
+
+              private var pushAgoText: String {
+                  guard let t = manager.lastPushAt else { return "还没刷新过" }
+                  let s = Int(Date().timeIntervalSince(t))
+                  if s < 60 { return "\(s) 秒前" }
+                  if s < 3600 { return "\(s / 60) 分钟前" }
+                  return "\(s / 3600) 小时前"
+              }
+
+              private var pushAgoColor: Color {
+                  guard let t = manager.lastPushAt else { return .red }
+                  return Date().timeIntervalSince(t) > 45 ? .red : .secondary
+              }
+
+              private func openAppSettings() {
+                  if let url = URL(string: UIApplication.openSettingsURLString) {
+                      UIApplication.shared.open(url)
                   }
               }
 
