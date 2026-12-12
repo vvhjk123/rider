@@ -1554,8 +1554,16 @@ jobs:
               }
               @Published private(set) var busy = false
               @Published private(set) var message = "还没上报过"
+              @Published var autoOn: Bool = (UserDefaults.standard.object(forKey: "auto.on") as? Bool) ?? true {
+                  didSet { UserDefaults.standard.set(autoOn, forKey: "auto.on") }
+              }
+              @Published private(set) var lastAutoAt: Date? = UserDefaults.standard.object(forKey: "auto.last") as? Date
+              @Published private(set) var autoError: String = ""
+
               @Published private(set) var leaveStatus = UserDefaults.standard.string(forKey: "leave.status") ?? ""
               @Published private(set) var leaveNote = UserDefaults.standard.string(forKey: "leave.note") ?? ""
+
+              private var autoTimer: Timer?
 
               private init() {}
 
@@ -1629,38 +1637,73 @@ jobs:
               }
 
               @MainActor func upload(manager: LiveActivityManager, track: TrackStore) {
-                  guard let url = apiURL else { message = "先填 token 和 owner/repo"; return }
-                  if riderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                      message = "先在上面填自己的名字（站长按名字认人）"
+                  send(manager: manager, track: track, silent: false)
+              }
+
+              /// silent = 自动上报：不刷 UI 文案，失败也不打扰
+              @MainActor func send(manager: LiveActivityManager, track: TrackStore, silent: Bool) {
+                  guard let url = apiURL else {
+                      if !silent { message = "先填 token 和 owner/repo" }
                       return
                   }
+                  if riderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                      if !silent { message = "先在上面填自己的名字（站长按名字认人）" }
+                      return
+                  }
+                  if busy && silent { return }
                   busy = true
-                  message = "上报中…"
+                  if !silent { message = "上报中…" }
                   let body = snapshot(manager: manager, track: track)
+                  let name = safeName
                   Task {
                       do {
                           let sha = try await self.currentSha(url: url)
                           var payload: [String: Any] = [
-                              "message": "rider \(self.safeName) \(Date().description)",
+                              "message": "live \(name) \(Int(Date().timeIntervalSince1970))",
                               "content": Data(try JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted])).base64EncodedString()
                           ]
                           if let sha = sha { payload["sha"] = sha }
                           var req = URLRequest(url: url)
                           req.httpMethod = "PUT"
-                          req.timeoutInterval = 25
+                          req.timeoutInterval = 20
                           for (k, v) in self.headers { req.setValue(v, forHTTPHeaderField: k) }
                           req.httpBody = try JSONSerialization.data(withJSONObject: payload)
                           let (_, resp) = try await URLSession.shared.data(for: req)
                           let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                           self.busy = false
-                          self.message = (200...299).contains(code)
-                              ? "已上报给站长（\(self.safeName)）"
-                              : "上报失败：HTTP \(code)（token 要有 Contents 写权限）"
+                          if (200...299).contains(code) {
+                              self.autoError = ""
+                              self.lastAutoAt = Date()
+                              UserDefaults.standard.set(self.lastAutoAt, forKey: "auto.last")
+                              if !silent { self.message = "已上报给站长（\(name)）" }
+                          } else {
+                              self.autoError = "HTTP \(code)"
+                              if !silent { self.message = "上报失败：HTTP \(code)（token 要有 Contents 写权限）" }
+                          }
                       } catch {
                           self.busy = false
-                          self.message = "上报失败：\(error.localizedDescription)"
+                          self.autoError = error.localizedDescription
+                          if !silent { self.message = "上报失败：\(error.localizedDescription)" }
                       }
                   }
+              }
+
+              /// 开实时上报：上班时每隔一段时间自动推一次，站长那边就一直在跳
+              @MainActor func startAuto(manager: LiveActivityManager, track: TrackStore) {
+                  stopAuto()
+                  guard autoOn, !token.isEmpty, !riderName.isEmpty else { return }
+                  let timer = Timer(timeInterval: 30, repeats: true) { _ in
+                      Task { @MainActor in
+                          self.send(manager: manager, track: track, silent: true)
+                      }
+                  }
+                  RunLoop.main.add(timer, forMode: .common)
+                  autoTimer = timer
+              }
+
+              @MainActor func stopAuto() {
+                  autoTimer?.invalidate()
+                  autoTimer = nil
               }
 
               /// 主要用来拉站长的审批结果
@@ -1911,7 +1954,7 @@ jobs:
                       Form {
                           Section {
                               HStack {
-                                  Text("v8.8 · 扫码绑定").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("v8.9 · 实时上报").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                                   Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
                                   Spacer(minLength: 0)
                               }
@@ -2139,14 +2182,32 @@ jobs:
                               TextField("仓库 owner/repo", text: $sync.repo)
                                   .textInputAutocapitalization(.never)
                                   .autocorrectionDisabled()
+                              Toggle("实时上报（每 30 秒自动推一次）", isOn: $sync.autoOn)
                               Button {
                                   sync.upload(manager: manager, track: track)
                               } label: {
                                   HStack {
-                                      Text("上报今天的数据给站长")
+                                      Text("立刻上报一次")
                                       Spacer()
                                       if sync.busy { ProgressView() }
                                   }
+                              }
+                              TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                  HStack {
+                                      Text("实时状态")
+                                      Spacer()
+                                      Text(sync.autoOn
+                                           ? (sync.lastAutoAt == nil ? "已开，等第一次推送"
+                                              : "在线 · " + pushGap(sync.lastAutoAt) + " 前推过")
+                                           : "已关")
+                                          .font(.caption)
+                                          .foregroundStyle(sync.autoError.isEmpty ? Color.green : Color.red)
+                                  }
+                              }
+                              if !sync.autoError.isEmpty {
+                                  Text("上次没推上去：" + sync.autoError)
+                                      .font(.caption)
+                                      .foregroundStyle(.red)
                               }
                               Button {
                                   sync.download(manager: manager)
@@ -2262,14 +2323,29 @@ jobs:
                           }, onClose: { scanning = false })
                       }
                       .onAppear {
+                          sync.startAuto(manager: manager, track: track)
                           cfg.sync()
                           manager.refreshNow()
                           if deepKeepAlive && !loc.isRunning { loc.start() }
                       }
                       .onChange(of: scenePhase) { phase in
-                          if phase == .active { manager.refreshNow() }
+                          if phase == .active {
+                              manager.refreshNow()
+                              sync.startAuto(manager: manager, track: track)
+                          }
+                      }
+                      .onChange(of: sync.autoOn) { _ in
+                          sync.startAuto(manager: manager, track: track)
                       }
                   }
+              }
+
+              private func pushGap(_ d: Date?) -> String {
+                  guard let d = d else { return "—" }
+                  let s = Int(Date().timeIntervalSince(d))
+                  if s < 60 { return "\(s) 秒" }
+                  if s < 3600 { return "\(s / 60) 分钟" }
+                  return "\(s / 3600) 小时"
               }
 
               private var pushAgoText: String {
