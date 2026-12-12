@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 5
-                  versionName "1.4"
+                  versionCode 6
+                  versionName "1.5"
               }
 
               buildTypes {
@@ -240,6 +240,8 @@ jobs:
               /** riders/ 下的文件名缓存，冷启动也用上次的，不怕列表接口被限流 */
               var names: MutableList<String> = mutableListOf()
               private var listAt: Long = 0L
+              /** riders/ 这个目录还不存在（骑手一次都没上报过）——这算连上了，只是没人 */
+              var dirMissing: Boolean = false
 
               private const val BRANCH = "main"
 
@@ -264,10 +266,15 @@ jobs:
               /** 只刷文件名，5 分钟内不重复请求；失败就沿用旧缓存 */
               private fun refreshNames() {
                   val now = System.currentTimeMillis()
-                  if (names.isNotEmpty() && now - listAt < 5 * 60 * 1000L) return
+                  if (now - listAt < 5 * 60 * 1000L) return
                   try {
                       val c = http("https://api.github.com/repos/$repo/contents/riders", auth = true)
                       val text = body(c)
+                      if (c.responseCode == 404) {
+                          dirMissing = true
+                          listAt = now
+                          return
+                      }
                       if (c.responseCode in 200..299) {
                           val arr = JSONArray(text)
                           val list = mutableListOf<String>()
@@ -275,13 +282,29 @@ jobs:
                               val n = arr.optJSONObject(i)?.optString("name") ?: ""
                               if (n.endsWith(".json")) list.add(n)
                           }
-                          if (list.isNotEmpty()) {
-                              names = list
-                              listAt = now
-                              Settings.persistNames(list)
-                          }
+                          dirMissing = list.isEmpty()
+                          names = list
+                          listAt = now
+                          if (list.isNotEmpty()) Settings.persistNames(list)
                       }
                   } catch (_: Exception) {
+                  }
+              }
+
+              /** 列表接口被限流（匿名 60 次/小时）时，直接扒 GitHub 的目录页 */
+              private fun listFromHtml(): List<String> {
+                  try {
+                      val c = http("https://github.com/$repo/tree/$BRANCH/riders")
+                      val t = body(c)
+                      if (c.responseCode == 404) {
+                          dirMissing = true
+                          return emptyList()
+                      }
+                      if (c.responseCode !in 200..299) return emptyList()
+                      val re = Regex("\"name\":\"([^\"]{1,80}?\\.json)\"")
+                      return re.findAll(t).map { it.groupValues[1] }.distinct().toList()
+                  } catch (_: Exception) {
+                      return emptyList()
                   }
               }
 
@@ -317,8 +340,18 @@ jobs:
               /** 并发拉所有人，一个失败不影响别人 */
               suspend fun listRiders(): List<Rider> = withContext(Dispatchers.IO) {
                   refreshNames()
+                  if (names.isEmpty()) {
+                      val fromHtml = listFromHtml()
+                      if (fromHtml.isNotEmpty()) {
+                          names = fromHtml.toMutableList()
+                          Settings.persistNames(fromHtml)
+                      }
+                  }
                   val files = names.toList()
-                  if (files.isEmpty()) throw Exception("还没找到骑手名单，等一下下")
+                  if (files.isEmpty()) {
+                      if (dirMissing) return@withContext emptyList()
+                      throw Exception("连不上 GitHub，稍后自动重试")
+                  }
                   val list = coroutineScope {
                       files.take(50).map { f ->
                           async(Dispatchers.IO) {
@@ -606,7 +639,7 @@ jobs:
                           Feed.riders = list
                           Feed.lastAt = System.currentTimeMillis()
                           Feed.error = ""
-                          if (list.isEmpty()) msg = " riders/ 里还没有人上报" else if (!silent) msg = ""
+                          msg = ""
                       } catch (e: Exception) {
                           Feed.error = e.message ?: "加载失败"
                           if (!silent) msg = Feed.error
@@ -760,7 +793,7 @@ jobs:
                       Text("谁跑得最多", color = SubText, fontSize = 12.sp)
                       Spacer(Modifier.height(6.dp))
                       if (riders.isEmpty()) {
-                          Text(msg.ifEmpty { "还没拉到数据，点右上角刷新" }, color = SubText, fontSize = 12.sp)
+                          Text("已连上 · 还没有骑手上报，等骑手点一次「上报今天的数据给站长」", color = SubText, fontSize = 12.sp)
                       } else {
                           riders.take(5).forEachIndexed { i, r ->
                               Row(
@@ -801,7 +834,7 @@ jobs:
                       Spacer(Modifier.height(40.dp))
                       Text(msg.ifEmpty { "还没有骑手在上报" }, color = SubText, fontSize = 13.sp)
                       Spacer(Modifier.height(8.dp))
-                      Text("让骑手在 iPhone 上填名字 + token，点「上报今天的数据给站长」", color = SubText,
+                      Text("已经连上仓库了，等骑手在 iPhone 上点「上报今天的数据给站长」", color = SubText,
                           fontSize = 11.sp)
                   }
               } else {
