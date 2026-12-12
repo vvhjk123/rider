@@ -485,15 +485,22 @@ jobs:
               }
 
               func start() {
-                  manager.requestAlwaysAuthorization()
                   manager.allowsBackgroundLocationUpdates = true
-                  manager.startUpdatingLocation()
+                  switch manager.authorizationStatus {
+                  case .notDetermined:
+                      // 第一步先要“使用期间”，用户点允许后系统才会给“始终”的选项
+                      manager.requestWhenInUseAuthorization()
+                  case .authorizedWhenInUse:
+                      // 已经在用，顺手把“始终”也问了
+                      manager.requestAlwaysAuthorization()
+                      manager.startUpdatingLocation()
+                  case .authorizedAlways:
+                      manager.startUpdatingLocation()
+                  default:
+                      break
+                  }
                   isRunning = true
                   updateStatus()
-                  // 没定位权限时给个默认值，别让后台更新直接崩
-                  if manager.authorizationStatus == .notDetermined {
-                      manager.requestWhenInUseAuthorization()
-                  }
               }
 
               func stop() {
@@ -514,6 +521,10 @@ jobs:
 
               func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
                   updateStatus()
+                  if manager.authorizationStatus == .authorizedWhenInUse && isRunning {
+                      // 再要一次“始终”，锁屏才不会断
+                      manager.requestAlwaysAuthorization()
+                  }
                   if isRunning, manager.authorizationStatus == .authorizedAlways
                       || manager.authorizationStatus == .authorizedWhenInUse {
                       manager.startUpdatingLocation()
@@ -1577,7 +1588,7 @@ jobs:
               @Published private(set) var leaveStatus = UserDefaults.standard.string(forKey: "leave.status") ?? ""
               @Published private(set) var leaveNote = UserDefaults.standard.string(forKey: "leave.note") ?? ""
 
-              private var autoTimer: Timer?
+              private var ticker: DispatchSourceTimer?
 
               private init() {}
 
@@ -1655,7 +1666,7 @@ jobs:
               }
 
               /// silent = 自动上报：不刷 UI 文案，失败也不打扰
-              @MainActor func send(manager: LiveActivityManager, track: TrackStore, silent: Bool) {
+              @MainActor func send(manager: LiveActivityManager, track: TrackStore, silent: Bool, retry: Int = 0) {
                   guard let url = apiURL else {
                       if !silent { message = "先填 token 和 owner/repo" }
                       return
@@ -1698,32 +1709,51 @@ jobs:
                           } else {
                               self.autoError = "HTTP \(code)"
                               if !silent { self.message = "上报失败：HTTP \(code)（token 要有 Contents 写权限）" }
+                              self.retryLater(retry, manager: manager, track: track)
                           }
                       } catch {
                           self.busy = false
                           let why = Self.human(error)
                           self.autoError = why
                           if !silent { self.message = "上报失败：" + why }
+                          self.retryLater(retry, manager: manager, track: track)
                       }
                   }
               }
 
-              /// 开实时上报：上班时每隔一段时间自动推一次，站长那边就一直在跳
-              @MainActor func startAuto(manager: LiveActivityManager, track: TrackStore) {
+              /// 打开 App 就连上：立刻推一次，之后每 10 秒推一次，断了自动重试。
+              /// 用 DispatchSourceTimer，App 在后台（定位/音频保活时）也照样走。
+              @MainActor func run(manager: LiveActivityManager, track: TrackStore) {
                   stopAuto()
-                  guard autoOn, !token.isEmpty, !riderName.isEmpty else { return }
-                  let timer = Timer(timeInterval: 10, repeats: true) { _ in
+                  guard autoOn else { return }
+                  guard !token.isEmpty, !riderName.isEmpty else { return }
+                  send(manager: manager, track: track, silent: true)
+
+                  let t = DispatchSource.makeTimerSource(queue: .main)
+                  t.schedule(deadline: .now() + 10, repeating: 10, leeway: .milliseconds(500))
+                  t.setEventHandler { [weak self] in
                       Task { @MainActor in
+                          guard let self = self else { return }
                           self.send(manager: manager, track: track, silent: true)
                       }
                   }
-                  RunLoop.main.add(timer, forMode: .common)
-                  autoTimer = timer
+                  t.resume()
+                  ticker = t
+              }
+
+              /// 失败后 4 秒、8 秒各再试一次，别等下一个 10 秒
+              @MainActor private func retryLater(_ retry: Int, manager: LiveActivityManager, track: TrackStore) {
+                  guard retry < 2 else { return }
+                  let delay = retry == 0 ? 4.0 : 8.0
+                  Task { @MainActor in
+                      try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                      self.send(manager: manager, track: track, silent: true, retry: retry + 1)
+                  }
               }
 
               @MainActor func stopAuto() {
-                  autoTimer?.invalidate()
-                  autoTimer = nil
+                  ticker?.cancel()
+                  ticker = nil
               }
 
               /// 主要用来拉站长的审批结果
@@ -1876,6 +1906,12 @@ jobs:
                   }
               }
 
+              /// 超过 45 秒没成功推过 = 断了
+              var online: Bool {
+                  guard let t = lastAutoAt else { return false }
+                  return Date().timeIntervalSince(t) < 45
+              }
+
               var leaveText: String {
                   switch leaveStatus {
                   case "approved": return "站长已批"
@@ -2025,7 +2061,7 @@ jobs:
                       Form {
                           Section {
                               HStack {
-                                  Text("v9.0 · 网络自检").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("v9.1 · 打开即连").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                                   Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
                                   Spacer(minLength: 0)
                               }
@@ -2268,11 +2304,11 @@ jobs:
                                       Text("实时状态")
                                       Spacer()
                                       Text(sync.autoOn
-                                           ? (sync.lastAutoAt == nil ? "已开，等第一次推送"
-                                              : "在线 · " + pushGap(sync.lastAutoAt) + " 前推过")
+                                           ? (sync.online ? "● 在线 · " + pushGap(sync.lastAutoAt) + "前推过"
+                                              : "○ 断了" + (sync.autoError.isEmpty ? "，等重连" : "：" + sync.autoError))
                                            : "已关")
                                           .font(.caption)
-                                          .foregroundStyle(sync.autoError.isEmpty ? Color.green : Color.red)
+                                          .foregroundStyle(sync.online ? Color.green : Color.red)
                                   }
                               }
                               if !sync.autoError.isEmpty {
@@ -2404,7 +2440,8 @@ jobs:
                           }, onClose: { scanning = false })
                       }
                       .onAppear {
-                          sync.startAuto(manager: manager, track: track)
+                          sync.run(manager: manager, track: track)
+                          if sync.autoOn && !loc.isRunning { loc.start() }
                           cfg.sync()
                           manager.refreshNow()
                           if deepKeepAlive && !loc.isRunning { loc.start() }
@@ -2412,11 +2449,13 @@ jobs:
                       .onChange(of: scenePhase) { phase in
                           if phase == .active {
                               manager.refreshNow()
-                              sync.startAuto(manager: manager, track: track)
+                              sync.run(manager: manager, track: track)
+                              if sync.autoOn && !loc.isRunning { loc.start() }
                           }
                       }
                       .onChange(of: sync.autoOn) { _ in
-                          sync.startAuto(manager: manager, track: track)
+                          sync.run(manager: manager, track: track)
+                          if sync.autoOn && !loc.isRunning { loc.start() }
                       }
                   }
               }
