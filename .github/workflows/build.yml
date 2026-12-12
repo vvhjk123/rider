@@ -549,6 +549,21 @@ jobs:
           import CoreLocation
           import Combine
 
+          struct TrackStop: Identifiable, Codable, Equatable {
+              var id = UUID()
+              var lat: Double
+              var lon: Double
+              var start: Date
+              var end: Date
+
+              var coordinate: CLLocationCoordinate2D {
+                  CLLocationCoordinate2D(latitude: lat, longitude: lon)
+              }
+              var minutes: Int { max(1, Int(end.timeIntervalSince(start) / 60)) }
+              var text: String { "\(minutes) 分钟" }
+              var short: String { "\(minutes)′" }
+          }
+
           final class TrackStore: ObservableObject {
 
               static let shared = TrackStore()
@@ -556,11 +571,18 @@ jobs:
               @Published private(set) var points: [CLLocationCoordinate2D] = []
               @Published private(set) var distance: Double = 0        // 米
               @Published private(set) var today: String = TrackStore.dayKey()
+              @Published private(set) var stops: [TrackStop] = []
 
+              private let stopsKey = "track.stops.v1"
               private let pointsKey = "track.points.v1"
               private let distKey = "track.distance.v1"
               private let dayKey = "track.day.v1"
               private var unsaved = 0
+
+              // 停留判定：40 米内赖够 3 分钟算一次停留
+              private var anchor: CLLocation?
+              private var anchorTime: Date?
+              private var openStopIndex: Int?
 
               private init() {
                   rolloverIfNeeded()
@@ -582,15 +604,49 @@ jobs:
                   }
                   points.append(c)
                   if points.count > 5000 { points.removeFirst(points.count - 5000) }
+                  trackStop(loc)
                   unsaved += 1
                   if unsaved >= 4 { save(); unsaved = 0 }
               }
 
               func clear() {
                   points = []
+                  stops = []
                   distance = 0
                   unsaved = 0
+                  anchor = nil
+                  anchorTime = nil
+                  openStopIndex = nil
                   save()
+              }
+
+              /// 停留：40 米范围内待够 3 分钟，就记成一处停留，走开时封口
+              private func trackStop(_ loc: CLLocation) {
+                  let now = loc.timestamp
+                  guard let a = anchor, let aTime = anchorTime else {
+                      anchor = loc
+                      anchorTime = now
+                      return
+                  }
+                  if loc.distance(from: a) < 40 {
+                      guard now.timeIntervalSince(aTime) >= 180 else { return }
+                      if let i = openStopIndex, i < stops.count {
+                          stops[i].end = now
+                          stops[i].lat = (stops[i].lat + loc.coordinate.latitude) / 2
+                          stops[i].lon = (stops[i].lon + loc.coordinate.longitude) / 2
+                      } else {
+                          stops.append(TrackStop(lat: loc.coordinate.latitude,
+                                                 lon: loc.coordinate.longitude,
+                                                 start: aTime, end: now))
+                          openStopIndex = stops.count - 1
+                      }
+                      unsaved += 1
+                      if unsaved >= 2 { save(); unsaved = 0 }
+                  } else {
+                      openStopIndex = nil
+                      anchor = loc
+                      anchorTime = now
+                  }
               }
 
               // MARK: - 展示
@@ -598,6 +654,7 @@ jobs:
               var kmText: String { String(format: "%.1f", distance / 1000) }
               var countText: String { "\(points.count) 个点" }
               var hasTrack: Bool { points.count > 1 }
+              var stopCountText: String { "\(stops.count) 处" }
 
               // MARK: - 存盘
 
@@ -611,7 +668,9 @@ jobs:
                   let key = Self.dayKey()
                   if let saved = UserDefaults.standard.string(forKey: dayKey), saved != key {
                       points = []
+                      stops = []
                       distance = 0
+                      openStopIndex = nil
                       save()
                   }
                   UserDefaults.standard.set(key, forKey: dayKey)
@@ -622,6 +681,9 @@ jobs:
                   let arr: [[Double]] = points.map { [$0.latitude, $0.longitude] }
                   UserDefaults.standard.set(arr, forKey: pointsKey)
                   UserDefaults.standard.set(distance, forKey: distKey)
+                  if let data = try? JSONEncoder().encode(stops) {
+                      UserDefaults.standard.set(data, forKey: stopsKey)
+                  }
               }
 
               private func load() {
@@ -632,6 +694,10 @@ jobs:
                       }
                   }
                   distance = UserDefaults.standard.double(forKey: distKey)
+                  if let data = UserDefaults.standard.data(forKey: stopsKey),
+                     let list = try? JSONDecoder().decode([TrackStop].self, from: data) {
+                      stops = list
+                  }
               }
           }
           SWIFT_J
@@ -648,6 +714,7 @@ jobs:
           struct RouteMapView: UIViewRepresentable {
 
               var points: [CLLocationCoordinate2D]
+              var stops: [TrackStop] = []
               var interactive: Bool = true
 
               func makeUIView(context: Context) -> MKMapView {
@@ -664,8 +731,9 @@ jobs:
               }
 
               func updateUIView(_ map: MKMapView, context: Context) {
-                  guard context.coordinator.stamp != points.count else { return }
-                  context.coordinator.stamp = points.count
+                  let stamp = points.count * 1000 + stops.count * 7 + (stops.last.map { Int($0.end.timeIntervalSince1970) % 997 } ?? 0)
+                  guard context.coordinator.stamp != stamp else { return }
+                  context.coordinator.stamp = stamp
 
                   map.removeOverlays(map.overlays)
                   for a in map.annotations where !(a is MKUserLocation) { map.removeAnnotation(a) }
@@ -685,6 +753,14 @@ jobs:
                                     animated: false)
                   }
 
+                  for st in stops {
+                      let pin = StopAnnotation()
+                      pin.coordinate = st.coordinate
+                      pin.title = "停了 " + st.text
+                      pin.duration = st.short
+                      map.addAnnotation(pin)
+                  }
+
                   let start = MKPointAnnotation()
                   start.coordinate = first
                   start.title = "出发"
@@ -699,6 +775,10 @@ jobs:
               }
 
               func makeCoordinator() -> Coordinator { Coordinator() }
+
+              final class StopAnnotation: MKPointAnnotation {
+                  var duration: String = ""
+              }
 
               final class Coordinator: NSObject, MKMapViewDelegate {
                   var stamp = -1
@@ -717,6 +797,20 @@ jobs:
 
                   func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
                       guard !(annotation is MKUserLocation) else { return nil }
+
+                      if let stop = annotation as? StopAnnotation {
+                          let id = "stop"
+                          let v = mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView
+                              ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: id)
+                          v.annotation = annotation
+                          v.markerTintColor = .systemBlue
+                          v.glyphText = stop.duration
+                          v.glyphTintColor = .white
+                          v.displayPriority = .required
+                          v.canShowCallout = false
+                          return v
+                      }
+
                       let id = "pin"
                       let v = mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView
                           ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: id)
@@ -747,22 +841,54 @@ jobs:
                           }
                           .frame(maxWidth: .infinity, maxHeight: .infinity)
                       } else {
-                          RouteMapView(points: track.points)
+                          RouteMapView(points: track.points, stops: track.stops)
                               .ignoresSafeArea(edges: .bottom)
                       }
 
-                      HStack(spacing: 14) {
-                          stat("今日里程", track.kmText + " km")
-                          Divider().frame(height: 26)
-                          stat("轨迹点", track.countText)
-                          Spacer(minLength: 0)
+                      ScrollView(.horizontal, showsIndicators: false) {
+                          HStack(spacing: 14) {
+                              stat("今日里程", track.kmText + " km")
+                              Divider().frame(height: 26)
+                              stat("轨迹点", track.countText)
+                              Divider().frame(height: 26)
+                              stat("停留", track.stopCountText)
+                              Spacer(minLength: 0)
+                          }
+                          .padding(.horizontal, 16)
                       }
-                      .padding(.horizontal, 16)
                       .padding(.vertical, 12)
                       .background(.bar)
+
+                      if !track.stops.isEmpty {
+                          List(track.stops.reversed()) { st in
+                              HStack(spacing: 10) {
+                                  Image(systemName: "pause.circle.fill")
+                                      .foregroundStyle(.blue)
+                                  VStack(alignment: .leading, spacing: 2) {
+                                      Text("停留 " + st.text)
+                                          .font(.subheadline.weight(.semibold))
+                                      Text(timeText(st.start) + " – " + timeText(st.end))
+                                          .font(.caption)
+                                          .foregroundStyle(.secondary)
+                                  }
+                                  Spacer(minLength: 0)
+                                  Text(String(format: "%.5f, %.5f", st.lat, st.lon))
+                                      .font(.caption2)
+                                      .foregroundStyle(.tertiary)
+                              }
+                          }
+                          .listStyle(.plain)
+                          .frame(maxHeight: 170)
+                      }
                   }
                   .navigationTitle("今日轨迹")
                   .navigationBarTitleDisplayMode(.inline)
+              }
+
+              private func timeText(_ d: Date) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "HH:mm"
+                  return f.string(from: d)
               }
 
               private func stat(_ title: String, _ value: String) -> some View {
@@ -894,7 +1020,7 @@ jobs:
                           }
 
                           Section {
-                              RouteMapView(points: track.points, interactive: false)
+                              RouteMapView(points: track.points, stops: track.stops, interactive: false)
                                   .frame(height: 170)
                                   .clipShape(RoundedRectangle(cornerRadius: 12))
                                   .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
@@ -905,6 +1031,13 @@ jobs:
                                   Text(track.kmText + " 公里")
                                       .monospacedDigit()
                                       .foregroundStyle(.orange)
+                              }
+                              HStack {
+                                  Text("停留")
+                                  Spacer()
+                                  Text(track.stops.isEmpty ? "还没停过" : track.stopCountText)
+                                      .monospacedDigit()
+                                      .foregroundStyle(track.stops.isEmpty ? .secondary : .blue)
                               }
                               NavigationLink {
                                   RoutePage()
