@@ -458,8 +458,9 @@ jobs:
               override init() {
                   super.init()
                   manager.delegate = self
-                  manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
-                  manager.distanceFilter = 50
+                  manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+                  manager.distanceFilter = 20
+                  manager.activityType = .otherNavigation
                   manager.pausesLocationUpdatesAutomatically = false
               }
 
@@ -500,7 +501,8 @@ jobs:
               }
 
               func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-                  // 只为保活，不记录轨迹
+                  // 一边保活，一边把点攒进轨迹
+                  for loc in locations { TrackStore.shared.add(loc) }
               }
 
               func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
@@ -536,6 +538,246 @@ jobs:
               }
           }
           SWIFT_I
+          mkdir -p $(dirname App/TrackStore.swift)
+          cat > App/TrackStore.swift <<'SWIFT_J'
+          //
+          //  TrackStore.swift
+          //  跑单轨迹：把定位点攒起来，画成一条线。只存在这台手机上，不上传。
+          //
+
+          import Foundation
+          import CoreLocation
+          import Combine
+
+          final class TrackStore: ObservableObject {
+
+              static let shared = TrackStore()
+
+              @Published private(set) var points: [CLLocationCoordinate2D] = []
+              @Published private(set) var distance: Double = 0        // 米
+              @Published private(set) var today: String = TrackStore.dayKey()
+
+              private let pointsKey = "track.points.v1"
+              private let distKey = "track.distance.v1"
+              private let dayKey = "track.day.v1"
+              private var unsaved = 0
+
+              private init() {
+                  rolloverIfNeeded()
+                  load()
+              }
+
+              // MARK: - 写入
+
+              func add(_ loc: CLLocation) {
+                  rolloverIfNeeded()
+                  guard loc.horizontalAccuracy > 0, loc.horizontalAccuracy < 80 else { return }
+                  rolloverIfNeeded()
+                  let c = loc.coordinate
+                  if let last = points.last {
+                      let d = CLLocation(latitude: last.latitude, longitude: last.longitude).distance(from: loc)
+                      if d < 25 { return }                 // 原地抖动不算
+                      guard d < 800 else { return }        // 一次跳太远，是定位漂移
+                      distance += d
+                  }
+                  points.append(c)
+                  if points.count > 5000 { points.removeFirst(points.count - 5000) }
+                  unsaved += 1
+                  if unsaved >= 4 { save(); unsaved = 0 }
+              }
+
+              func clear() {
+                  points = []
+                  distance = 0
+                  unsaved = 0
+                  save()
+              }
+
+              // MARK: - 展示
+
+              var kmText: String { String(format: "%.1f", distance / 1000) }
+              var countText: String { "\(points.count) 个点" }
+              var hasTrack: Bool { points.count > 1 }
+
+              // MARK: - 存盘
+
+              private static func dayKey() -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyy-MM-dd"
+                  return f.string(from: Date())
+              }
+
+              private func rolloverIfNeeded() {
+                  let key = Self.dayKey()
+                  if let saved = UserDefaults.standard.string(forKey: dayKey), saved != key {
+                      points = []
+                      distance = 0
+                      save()
+                  }
+                  UserDefaults.standard.set(key, forKey: dayKey)
+                  today = key
+              }
+
+              private func save() {
+                  let arr: [[Double]] = points.map { [$0.latitude, $0.longitude] }
+                  UserDefaults.standard.set(arr, forKey: pointsKey)
+                  UserDefaults.standard.set(distance, forKey: distKey)
+              }
+
+              private func load() {
+                  if let arr = UserDefaults.standard.array(forKey: pointsKey) as? [[Double]] {
+                      points = arr.compactMap { p in
+                          guard p.count == 2 else { return nil }
+                          return CLLocationCoordinate2D(latitude: p[0], longitude: p[1])
+                      }
+                  }
+                  distance = UserDefaults.standard.double(forKey: distKey)
+              }
+          }
+          SWIFT_J
+          mkdir -p $(dirname App/RouteMapView.swift)
+          cat > App/RouteMapView.swift <<'SWIFT_K'
+          //
+          //  RouteMapView.swift
+          //  轨迹地图：橙色一条线 + 出发/现在两个点，自动缩放到整条轨迹
+          //
+
+          import SwiftUI
+          import MapKit
+
+          struct RouteMapView: UIViewRepresentable {
+
+              var points: [CLLocationCoordinate2D]
+              var interactive: Bool = true
+
+              func makeUIView(context: Context) -> MKMapView {
+                  let map = MKMapView()
+                  map.delegate = context.coordinator
+                  map.isZoomEnabled = interactive
+                  map.isScrollEnabled = interactive
+                  map.isRotateEnabled = false
+                  map.isPitchEnabled = false
+                  map.showsCompass = false
+                  map.showsScale = false
+                  map.pointOfInterestFilter = .excludingAll
+                  return map
+              }
+
+              func updateUIView(_ map: MKMapView, context: Context) {
+                  guard context.coordinator.stamp != points.count else { return }
+                  context.coordinator.stamp = points.count
+
+                  map.removeOverlays(map.overlays)
+                  for a in map.annotations where !(a is MKUserLocation) { map.removeAnnotation(a) }
+
+                  guard let first = points.first else { return }
+
+                  if points.count > 1 {
+                      let line = MKPolyline(coordinates: points, count: points.count)
+                      map.addOverlay(line)
+                      map.setVisibleMapRect(line.boundingMapRect,
+                                            edgePadding: UIEdgeInsets(top: 28, left: 28, bottom: 28, right: 28),
+                                            animated: false)
+                  } else {
+                      map.setRegion(MKCoordinateRegion(center: first,
+                                                       latitudinalMeters: 900,
+                                                       longitudinalMeters: 900),
+                                    animated: false)
+                  }
+
+                  let start = MKPointAnnotation()
+                  start.coordinate = first
+                  start.title = "出发"
+                  map.addAnnotation(start)
+
+                  if let last = points.last, points.count > 1 {
+                      let now = MKPointAnnotation()
+                      now.coordinate = last
+                      now.title = "现在"
+                      map.addAnnotation(now)
+                  }
+              }
+
+              func makeCoordinator() -> Coordinator { Coordinator() }
+
+              final class Coordinator: NSObject, MKMapViewDelegate {
+                  var stamp = -1
+
+                  func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+                      if let line = overlay as? MKPolyline {
+                          let r = MKPolylineRenderer(polyline: line)
+                          r.strokeColor = UIColor.systemOrange
+                          r.lineWidth = 4
+                          r.lineJoin = .round
+                          r.lineCap = .round
+                          return r
+                      }
+                      return MKOverlayRenderer(overlay: overlay)
+                  }
+
+                  func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+                      guard !(annotation is MKUserLocation) else { return nil }
+                      let id = "pin"
+                      let v = mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView
+                          ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: id)
+                      v.annotation = annotation
+                      v.markerTintColor = annotation.title == "出发" ? .systemGray : .systemOrange
+                      v.displayPriority = .required
+                      return v
+                  }
+              }
+          }
+
+          /// 全屏看轨迹
+          struct RoutePage: View {
+              @ObservedObject private var track = TrackStore.shared
+
+              var body: some View {
+                  VStack(spacing: 0) {
+                      if track.points.isEmpty {
+                          VStack(spacing: 10) {
+                              Image(systemName: "map")
+                                  .font(.system(size: 34))
+                                  .foregroundStyle(.secondary)
+                              Text("今天还没有轨迹")
+                                  .foregroundStyle(.secondary)
+                              Text("点上班、带着手机跑起来，这里就会画出路线。")
+                                  .font(.footnote)
+                                  .foregroundStyle(.secondary)
+                          }
+                          .frame(maxWidth: .infinity, maxHeight: .infinity)
+                      } else {
+                          RouteMapView(points: track.points)
+                              .ignoresSafeArea(edges: .bottom)
+                      }
+
+                      HStack(spacing: 14) {
+                          stat("今日里程", track.kmText + " km")
+                          Divider().frame(height: 26)
+                          stat("轨迹点", track.countText)
+                          Spacer(minLength: 0)
+                      }
+                      .padding(.horizontal, 16)
+                      .padding(.vertical, 12)
+                      .background(.bar)
+                  }
+                  .navigationTitle("今日轨迹")
+                  .navigationBarTitleDisplayMode(.inline)
+              }
+
+              private func stat(_ title: String, _ value: String) -> some View {
+                  VStack(alignment: .leading, spacing: 1) {
+                      Text(title)
+                          .font(.caption2)
+                          .foregroundStyle(.secondary)
+                      Text(value)
+                          .font(.subheadline.weight(.semibold))
+                          .monospacedDigit()
+                          .foregroundStyle(.orange)
+                  }
+              }
+          }
+          SWIFT_K
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -556,6 +798,7 @@ jobs:
               @AppStorage("deepKeepAlive")  private var deepKeepAlive: Bool = true
               @Environment(\.scenePhase) private var scenePhase
               @StateObject private var loc = LocationKeeper.shared
+              @StateObject private var track = TrackStore.shared
 
               private var isWorking: Bool { manager.isRunning }
 
@@ -647,6 +890,37 @@ jobs:
                               Text("后台")
                           } footer: {
                               Text("灵动岛的钱只有 App 在后台活着时才会涨。这里两条命：定位常驻 + 静音音频。定位必须在设置里选「始终」，只选“使用 App 时允许”一锁屏就停。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              RouteMapView(points: track.points, interactive: false)
+                                  .frame(height: 170)
+                                  .clipShape(RoundedRectangle(cornerRadius: 12))
+                                  .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+
+                              HStack {
+                                  Text("今日里程")
+                                  Spacer()
+                                  Text(track.kmText + " 公里")
+                                      .monospacedDigit()
+                                      .foregroundStyle(.orange)
+                              }
+                              NavigationLink {
+                                  RoutePage()
+                              } label: {
+                                  Text(track.hasTrack ? "放大看轨迹" : "查看轨迹地图")
+                              }
+                              Button(role: .destructive) {
+                                  track.clear()
+                              } label: {
+                                  Text("清空今天的轨迹")
+                              }
+                              .disabled(track.points.isEmpty)
+                          } header: {
+                              Text("跑单轨迹")
+                          } footer: {
+                              Text("点上班后会自动记，锁屏、装兜里也在记。只存在这台手机上，不上传；每天零点自动清空重记。")
                                   .font(.footnote)
                           }
 
@@ -1013,8 +1287,8 @@ jobs:
                   UIBackgroundModes:
                     - audio
                     - location
-                  NSLocationWhenInUseUsageDescription: 用来让跑单计时在后台也继续走，不记录、不上传你的位置。
-                  NSLocationAlwaysAndWhenInUseUsageDescription: 用来让跑单计时在后台也继续走，不记录、不上传你的位置。
+                  NSLocationWhenInUseUsageDescription: 用来在后台记录今天的跑单轨迹、让计时继续走。只存在这台手机上，不上传。
+                  NSLocationAlwaysAndWhenInUseUsageDescription: 用来在后台记录今天的跑单轨迹、让计时继续走。只存在这台手机上，不上传。
               settings:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.example.rider.island
