@@ -682,14 +682,15 @@ jobs:
                               .lineLimit(1)
 
                       } compactTrailing: {
-                          Text("\(context.state.orders)单")
-                              .font(.system(size: 12, weight: .bold, design: .rounded))
+                          Text(context.attributes.startDate, style: .timer)
+                              .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                               .monospacedDigit()
                               .foregroundStyle(.white)
+                              .frame(maxWidth: 46)
 
                       } minimal: {
-                          Text("\(context.state.orders)")
-                              .font(.system(size: 11, weight: .bold, design: .rounded))
+                          Text("¥" + money0(context.state.earned))
+                              .font(.system(size: 10, weight: .bold, design: .rounded))
                               .monospacedDigit()
                               .foregroundStyle(.orange)
                       }
@@ -770,6 +771,7 @@ jobs:
           }
 
           private func money2(_ v: Double) -> String { String(format: "%.2f", v) }
+          private func money0(_ v: Double) -> String { String(format: "%.0f", v) }
           private func money1(_ v: Double) -> String { String(format: "%.1f", v) }
           SWIFT_G
           mkdir -p $(dirname project.yml)
