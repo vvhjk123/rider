@@ -276,6 +276,9 @@ jobs:
           import AppIntents
           import ActivityKit
 
+          // 这个文件同时编译进 App 和灵动岛扩展：
+          // 扩展里只需要「认得出这个 Intent 类型」（给按钮用），真正干活发生在 App 进程。
+
           // MARK: - iOS 17：灵动岛 / 锁屏卡片里的按钮（不打开 App）
 
           @available(iOS 17.0, *)
@@ -285,13 +288,16 @@ jobs:
               static var description = IntentDescription("接到一单，立刻入账并刷新灵动岛")
 
               func perform() async throws -> some IntentResult {
+                  #if WIDGET
+                  return .result()
+                  #else
                   await MainActor.run {
                       LiveActivityManager.shared.recordOrder()
                   }
                   return .result()
+                  #endif
               }
           }
-
           // MARK: - iOS 16 起：快捷指令 / 后背轻点两下 / Siri
 
           struct RecordOrderIntent: AppIntent {
@@ -301,13 +307,16 @@ jobs:
               static var openAppWhenRun: Bool = false
 
               func perform() async throws -> some IntentResult {
+                  #if WIDGET
+                  return .result()
+                  #else
                   await MainActor.run {
                       LiveActivityManager.shared.recordOrder()
                   }
                   return .result()
+                  #endif
               }
           }
-
           struct UndoOrderIntent: AppIntent {
 
               static var title: LocalizedStringResource = "撤销一单"
@@ -315,15 +324,19 @@ jobs:
               static var openAppWhenRun: Bool = false
 
               func perform() async throws -> some IntentResult {
+                  #if WIDGET
+                  return .result()
+                  #else
                   await MainActor.run {
                       LiveActivityManager.shared.undoOrder()
                   }
                   return .result()
+                  #endif
               }
           }
-
           // MARK: - 让 Siri / 快捷指令 App 里能直接看到这两条
 
+          #if !WIDGET
           struct RiderShortcuts: AppShortcutsProvider {
 
               static var appShortcuts: [AppShortcut] {
@@ -338,6 +351,7 @@ jobs:
                   )
               }
           }
+          #endif
           SWIFT_H
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
@@ -729,6 +743,7 @@ jobs:
                 base:
                   PRODUCT_BUNDLE_IDENTIFIER: com.example.rider.island.widget
                   SKIP_INSTALL: YES
+                  SWIFT_ACTIVE_COMPILATION_CONDITIONS: WIDGET
           YAML_P
           mkdir -p $(dirname App/Assets.xcassets/Contents.json)
           cat > App/Assets.xcassets/Contents.json <<'JSON_A'
