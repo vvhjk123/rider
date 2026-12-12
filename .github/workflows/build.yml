@@ -80,8 +80,8 @@ jobs:
                   case 11..<13.5:  return 1.40   // 午高峰
                   case 17..<20:    return 1.45   // 晚高峰
                   case 20..<22:    return 1.20   // 夜高峰
-                  case 22..<24, 0..<6: return 0.90
-                  case 13.5..<17:  return 0.90   // 下午低谷
+                  case 22..<24, 0..<6: return 1.00   // 深夜不打折
+                  case 13.5..<17:  return 1.00       // 下午低谷不打折
                   default:         return 1.00
                   }
               }
@@ -533,7 +533,7 @@ jobs:
                           Section("单价倍率") {
                               Text("早高峰 7–9 点 ×1.35　午高峰 11–13:30 ×1.40")
                               Text("晚高峰 17–20 点 ×1.45　夜高峰 20–22 点 ×1.20")
-                              Text("下午 13:30–17 点、22 点后 ×0.90")
+                              Text("下午 13:30–17 点、22 点后 ×1.00（不打折，2.5 保底）")
                           }
                           .font(.footnote)
                           .foregroundStyle(.secondary)
