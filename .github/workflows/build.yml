@@ -26,7 +26,8 @@ jobs:
 
               /// 会变的部分：App 通过 Activity.update 刷新
               public struct ContentState: Codable, Hashable {
-                  var earned: Double        // 当前应收入（元）
+                  var earned: Double        // 预计收入（按效率推算，含时段倍率，一直在涨）
+                  var booked: Double        // 已入账（真实单量 × 起步价）
                   var orders: Int           // 今日已跑单量
                   var targetIncome: Double  // 今日目标收入
                   var phase: String         // 当前时段名（早高峰 / 平峰…）
@@ -59,6 +60,7 @@ jobs:
               @Published private(set) var orders: Int = UserDefaults.standard.integer(forKey: "todayOrders")
               @Published private(set) var sessionOrders: Int = 0
               @Published private(set) var earned: Double = 0
+              var booked: Double { Double(sessionOrders) * basePrice }
               @Published private(set) var lastError: String?
               @Published private(set) var lastEvent: String = "还没上班"
               @Published private(set) var activityCount: Int = 0
@@ -100,9 +102,9 @@ jobs:
                   }
               }
 
-              /// 这一单值多少钱（起步价 × 当前时段倍率）
+              /// 每单单价：就是起步价，不随时段变（倍率只作用于预计收入）
               func unitPrice(at date: Date = Date()) -> Double {
-                  basePrice * hourFactor(date)
+                  basePrice
               }
 
               /// 按时间推算的在途收入：一直在涨
@@ -111,11 +113,14 @@ jobs:
                   return basePrice * ordersPerHour * hourFactor(Date()) * (secs / 3600.0)
               }
 
-              /// 最终展示金额：时间推算 与 真实单量入账 取大的那个
+              /// 已入账：真实单量 × 起步价
+              private func bookedNow() -> Double {
+                  Double(sessionOrders) * basePrice
+              }
+
+              /// 预计收入：按效率 × 时段倍率推算，一直在涨
               private func recalc() -> Double {
-                  let byTime = timeAccrued()
-                  let byOrder = Double(sessionOrders) * unitPrice()
-                  return max(byTime, byOrder)
+                  timeAccrued()
               }
 
               // MARK: - 生命周期
@@ -150,6 +155,7 @@ jobs:
                                                    ordersPerHour: ordersPerHour)
                   let state = RiderAttributes.ContentState(
                       earned: 0,
+                      booked: 0,
                       orders: orders,
                       targetIncome: targetIncome,
                       phase: phaseName(startDate),
@@ -179,7 +185,7 @@ jobs:
                   orders += 1
                   UserDefaults.standard.set(orders, forKey: "todayOrders")
                   earned = recalc()
-                  lastEvent = "入账一单 " + timeText(Date())
+                  lastEvent = "入账 ¥" + String(format: "%.2f", basePrice) + " " + timeText(Date())
                   Task { await push() }
               }
 
@@ -211,6 +217,7 @@ jobs:
                   let now = Date()
                   let state = RiderAttributes.ContentState(
                       earned: earned,
+                      booked: bookedNow(),
                       orders: orders,
                       targetIncome: targetIncome,
                       phase: phaseName(now),
@@ -424,14 +431,14 @@ jobs:
                       Form {
                           Section {
                               VStack(alignment: .leading, spacing: 2) {
-                                  Text(isWorking ? "本次应收入" : "还没上班")
+                                  Text(isWorking ? "本次预计收入" : "还没上班")
                                       .font(.footnote)
                                       .foregroundStyle(.secondary)
                                   Text("¥" + String(format: "%.2f", manager.earned))
                                       .font(.system(size: 40, weight: .heavy, design: .rounded))
                                       .monospacedDigit()
                                       .foregroundStyle(isWorking ? .orange : .secondary)
-                                  Text("本次 \(manager.sessionOrders) 单 · 今日 \(manager.orders) 单 · 每单 ¥" + String(format: "%.2f", manager.unitPrice()))
+                                  Text("已入账 ¥" + String(format: "%.2f", manager.booked) + " · 本次 \(manager.sessionOrders) 单 · 今日 \(manager.orders) 单")
                                       .font(.footnote)
                                       .foregroundStyle(.secondary)
                               }
@@ -469,7 +476,7 @@ jobs:
                               Text("记单")
                           } footer: {
                               Text(isWorking
-                                   ? "金额每 3 秒自动涨一次（按效率推算的在途收入）；点「接到一单」会按真实单价校正，取两者高的那个。锁屏和灵动岛上也能直接点，不用解锁。"
+                                   ? "点一次入账 \(String(format: "%.2f", manager.unitPrice())) 元，进「已入账」；上面的预计收入按效率自己在涨，两个数分开算。锁屏和灵动岛也能直接点，不用解锁。"
                                    : "先点下面的上班，灵动岛出现后就能记单了。")
                                   .font(.footnote)
                           }
@@ -531,9 +538,10 @@ jobs:
                           }
 
                           Section("单价倍率") {
+                              Text("倍率只作用于「预计收入」（按效率推算的那个数），不影响每单单价。")
                               Text("早高峰 7–9 点 ×1.35　午高峰 11–13:30 ×1.40")
                               Text("晚高峰 17–20 点 ×1.45　夜高峰 20–22 点 ×1.20")
-                              Text("下午 13:30–17 点、22 点后 ×1.00（不打折，2.5 保底）")
+                              Text("其余时段 ×1.00；每单单价固定 = 起步价")
                           }
                           .font(.footnote)
                           .foregroundStyle(.secondary)
@@ -605,7 +613,7 @@ jobs:
                       DynamicIsland {
                           DynamicIslandExpandedRegion(.leading) {
                               VStack(alignment: .leading, spacing: 0) {
-                                  Text("应收入")
+                                  Text("预计收入")
                                       .font(.system(size: 10, weight: .semibold))
                                       .foregroundStyle(.white.opacity(0.5))
                                   Text("¥" + money2(context.state.earned))
@@ -613,6 +621,11 @@ jobs:
                                       .monospacedDigit()
                                       .foregroundStyle(.orange)
                                       .minimumScaleFactor(0.7)
+                                      .lineLimit(1)
+                                  Text("已入账 ¥" + money2(context.state.booked))
+                                      .font(.system(size: 9.5, weight: .semibold))
+                                      .monospacedDigit()
+                                      .foregroundStyle(.white.opacity(0.55))
                                       .lineLimit(1)
                               }
                               .padding(.leading, 2)
@@ -697,13 +710,17 @@ jobs:
                   VStack(spacing: 10) {
                       HStack(alignment: .lastTextBaseline) {
                           VStack(alignment: .leading, spacing: 1) {
-                              Text("当前应收入")
+                              Text("预计收入")
                                   .font(.system(size: 10, weight: .semibold))
                                   .foregroundStyle(.white.opacity(0.5))
                               Text("¥" + money2(context.state.earned))
                                   .font(.system(size: 32, weight: .heavy, design: .rounded))
                                   .monospacedDigit()
                                   .foregroundStyle(.orange)
+                              Text("已入账 ¥" + money2(context.state.booked))
+                                  .font(.system(size: 10.5, weight: .semibold))
+                                  .monospacedDigit()
+                                  .foregroundStyle(.white.opacity(0.6))
                           }
 
                           Spacer(minLength: 0)
