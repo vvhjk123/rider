@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 2
+                  versionName "1.1"
               }
 
               buildTypes {
@@ -92,6 +92,7 @@ jobs:
               implementation 'androidx.activity:activity-compose:1.8.0'
               implementation 'androidx.core:core-ktx:1.12.0'
               implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.6.2'
+              implementation 'com.google.zxing:core:3.5.2'
           }
           A_APP
           cat > app/src/main/AndroidManifest.xml <<'A_MANIFEST'
@@ -319,6 +320,7 @@ jobs:
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.setContent
           import androidx.compose.foundation.Canvas
+          import androidx.compose.foundation.Image
           import androidx.compose.foundation.background
           import androidx.compose.foundation.clickable
           import androidx.compose.foundation.layout.*
@@ -335,7 +337,12 @@ jobs:
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.graphics.Path
           import androidx.compose.ui.graphics.StrokeCap
+          import androidx.compose.ui.graphics.asImageBitmap
           import androidx.compose.ui.graphics.drawscope.Stroke
+          import android.graphics.Bitmap
+          import com.google.zxing.BarcodeFormat
+          import com.google.zxing.EncodeHintType
+          import com.google.zxing.qrcode.QRCodeWriter
           import androidx.compose.ui.platform.LocalContext
           import androidx.compose.ui.text.font.FontWeight
           import androidx.compose.ui.text.style.TextOverflow
@@ -743,6 +750,8 @@ jobs:
           fun SettingsPage(ctx: android.content.Context, onSaved: () -> Unit) {
               var token by remember { mutableStateOf(Settings.token) }
               var repo by remember { mutableStateOf(Settings.repo) }
+              var who by remember { mutableStateOf("") }
+              var qr by remember { mutableStateOf<Bitmap?>(null) }
               Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                   Spacer(Modifier.height(8.dp))
                   CardBox {
@@ -760,22 +769,67 @@ jobs:
                       }
                   }
                   CardBox {
+                      Text("给骑手生成绑定码", color = SubText, fontSize = 12.sp)
+                      Text("骑手用 iPhone 扫一下，仓库、token、名字就都填好了，不用手打", color = SubText,
+                          fontSize = 11.sp)
+                      Spacer(Modifier.height(10.dp))
+                      OutlinedTextField(who, { who = it }, label = { Text("这个码给谁（可不填）", fontSize = 11.sp) },
+                          modifier = Modifier.fillMaxWidth(), singleLine = true)
+                      Spacer(Modifier.height(8.dp))
+                      Button(onClick = {
+                          Settings.save(ctx, token.trim(), repo.trim())
+                          qr = makeQr(repo.trim(), token.trim(), who.trim())
+                      }, colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
+                          Text("生成二维码", color = Color.Black, fontSize = 13.sp)
+                      }
+                      qr?.let { bmp ->
+                          Spacer(Modifier.height(12.dp))
+                          Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                              Image(bitmap = bmp.asImageBitmap(), contentDescription = "绑定码",
+                                  modifier = Modifier.size(240.dp).background(Color.White, RoundedCornerShape(12.dp))
+                                      .padding(8.dp))
+                          }
+                          Spacer(Modifier.height(8.dp))
+                          Text("这张码里有 token，只给自家骑手扫，别发群里", color = RedC, fontSize = 11.sp)
+                      }
+                  }
+                  CardBox {
                       Text("怎么用", color = SubText, fontSize = 12.sp)
                       Spacer(Modifier.height(6.dp))
                       Text(
-                          "1. 骑手在自己的 iPhone 上填同一个 token，名字写自己的称呼，点「上报今天的数据给站长」。\n" +
-                              "2. 数据会传到仓库 riders/名字.json。这里点右上角「刷新」就能看到。\n" +
-                              "3. 请假也在这里批，骑手点「拉取站长的处理结果」就能看到。",
+                          "1. 骑手装 iPhone 版，点「扫站长的绑定码」对准上面这张图。\n" +
+                              "2. 骑手点「上报今天的数据给站长」。\n" +
+                              "3. 你回这里点右上角「刷新」，就有人了。请假也在这里批。",
                           color = SubText, fontSize = 11.sp
                       )
-                  }
-                  CardBox {
-                      Text("token 需要 Contents 读写权限（Fine-grained token，只勾 rider 仓库）", color = SubText,
-                          fontSize = 11.sp)
                   }
                   Spacer(Modifier.height(20.dp))
               }
           }
+
+          /** 把仓库 / token / 名字编成二维码里的绑定链接 */
+          fun makeQr(repo: String, token: String, name: String): Bitmap? {
+              if (repo.isEmpty() || token.isEmpty()) return null
+              val text = "dida://join?repo=" + enc(repo) + "&token=" + enc(token) +
+                  (if (name.isEmpty()) "" else "&name=" + enc(name))
+              return try {
+                  val size = 600
+                  val hints = mapOf(EncodeHintType.MARGIN to 1, EncodeHintType.CHARACTER_SET to "UTF-8")
+                  val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size, hints)
+                  val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+                  for (x in 0 until size) {
+                      for (y in 0 until size) {
+                          bmp.setPixel(x, y, if (matrix.get(x, y)) android.graphics.Color.BLACK
+                          else android.graphics.Color.WHITE)
+                      }
+                  }
+                  bmp
+              } catch (e: Exception) {
+                  null
+              }
+          }
+
+          fun enc(s: String): String = java.net.URLEncoder.encode(s, "UTF-8")
           K_MAIN
 
       - uses: gradle/actions/setup-gradle@v3
