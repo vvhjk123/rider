@@ -1,0 +1,2826 @@
+name: Build IPA ARM
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: write sources
+        run: |
+          mkdir -p $(dirname App/RiderAttributes.swift)
+          cat > App/RiderAttributes.swift <<'SWIFT_A'
+          //
+          //  RiderAttributes.swift
+          //  共享给 App 与 Widget 的两端模型
+          //
+
+          import Foundation
+          import ActivityKit
+
+          struct RiderAttributes: ActivityAttributes {
+
+              /// 会变的部分：App 通过 Activity.update 刷新
+              public struct ContentState: Codable, Hashable {
+                  var earned: Double        // 预计收入（按效率推算，含时段倍率，一直在涨）
+                  var booked: Double        // 已入账（真实单量 × 起步价）
+                  var orders: Int           // 今日已跑单量
+                  var targetIncome: Double  // 今日目标收入
+                  var phase: String         // 当前时段名（早高峰 / 平峰…）
+                  var updatedAt: Date       // 最后一次刷新时间
+              }
+
+              // 固定不变的部分：开启时写入
+              var startDate: Date           // 上班打卡时间
+              var basePrice: Double         // 起步价（元/单）
+              var ordersPerHour: Double     // 跑单效率（单/小时）
+          }
+          SWIFT_A
+          mkdir -p $(dirname App/LiveActivityManager.swift)
+          cat > App/LiveActivityManager.swift <<'SWIFT_B'
+          //
+          //  LiveActivityManager.swift
+          //  灵动岛 / 锁屏实时活动：时间在走的同时金额一直在涨，点单再按真实单价校正
+          //
+
+          import Foundation
+          import ActivityKit
+          import SwiftUI
+
+          @MainActor
+          final class LiveActivityManager: ObservableObject {
+
+              static let shared = LiveActivityManager()
+
+              @Published private(set) var isRunning = false
+              @Published private(set) var orders: Int = UserDefaults.standard.integer(forKey: "todayOrders")
+              @Published private(set) var sessionOrders: Int = 0
+              @Published private(set) var earned: Double = 0
+              var booked: Double { Double(sessionOrders) * basePrice }
+              @Published private(set) var lastError: String?
+              @Published private(set) var lastEvent: String = "还没上班"
+              @Published private(set) var activityCount: Int = 0
+              @Published private(set) var lastPushAt: Date?
+
+              private var activity: Activity<RiderAttributes>?
+              private var refreshTask: Task<Void, Never>?
+              private var startDate = Date()
+              private var basePrice: Double = 2.5
+              private var ordersPerHour: Double = 6
+              private var targetIncome: Double = 180
+
+              // MARK: - 计价口径
+
+              private func cfg(_ key: String, _ fallback: Double) -> Double {
+                  let v = UserDefaults.standard.double(forKey: key)
+                  return v > 0 ? v : fallback
+              }
+
+              private func hourFactor(_ date: Date) -> Double {
+                  let h = Double(Calendar.current.component(.hour, from: date))
+                       + Double(Calendar.current.component(.minute, from: date)) / 60.0
+                  switch h {
+                  case 7..<9:      return cfg("factorMorning", 1.35)   // 早高峰
+                  case 11..<13.5:  return cfg("factorNoon", 1.40)      // 午高峰
+                  case 17..<20:    return cfg("factorEvening", 1.45)   // 晚高峰
+                  case 20..<22:    return cfg("factorNight", 1.20)     // 夜高峰
+                  case 22..<24, 0..<6: return cfg("factorOther", 1.00) // 深夜不打折
+                  case 13.5..<17:  return cfg("factorOther", 1.00)     // 下午低谷不打折
+                  default:         return cfg("factorOther", 1.00)
+                  }
+              }
+
+              private func phaseName(_ date: Date) -> String {
+                  let h = Double(Calendar.current.component(.hour, from: date))
+                       + Double(Calendar.current.component(.minute, from: date)) / 60.0
+                  switch h {
+                  case 7..<9:      return "早高峰"
+                  case 11..<13.5:  return "午高峰"
+                  case 17..<20:    return "晚高峰"
+                  case 20..<22:    return "夜高峰"
+                  case 22..<24, 0..<6: return "深夜"
+                  case 13.5..<17:  return "下午低谷"
+                  default:         return "平峰"
+                  }
+              }
+
+              /// 每单单价：就是起步价，不随时段变（倍率只作用于预计收入）
+              func unitPrice(at date: Date = Date()) -> Double {
+                  basePrice
+              }
+
+              /// 按时间推算的在途收入：一直在涨
+              private func timeAccrued() -> Double {
+                  let secs = max(0, Date().timeIntervalSince(startDate))
+                  return basePrice * ordersPerHour * hourFactor(Date()) * (secs / 3600.0)
+              }
+
+              /// 这次上班已经在线多少秒（上报给站长用）
+              var onlineSeconds: Int {
+                  isRunning ? max(0, Int(Date().timeIntervalSince(startDate))) : 0
+              }
+
+              /// 已入账：真实单量 × 起步价
+              private func bookedNow() -> Double {
+                  Double(sessionOrders) * basePrice
+              }
+
+              /// 预计收入：按效率 × 时段倍率推算，一直在涨
+              private func recalc() -> Double {
+                  timeAccrued()
+              }
+
+              // MARK: - 生命周期
+
+              func start(basePrice: Double, ordersPerHour: Double, targetIncome: Double, orders: Int) async {
+                  lastError = nil
+
+                  guard #available(iOS 16.2, *) else {
+                      lastError = "系统版本低于 iOS 16.1，灵动岛用不了"
+                      return
+                  }
+                  guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+                      lastError = "系统里的「实时活动」被关了：设置 → 滴答到账 → 实时活动，打开后再试"
+                      return
+                  }
+
+                  // 先清掉之前残留的（旧的没结束会占名额，导致新建失败）
+                  for old in Activity<RiderAttributes>.activities {
+                      await old.end(nil, dismissalPolicy: .immediate)
+                  }
+
+                  self.basePrice = basePrice
+                  self.ordersPerHour = ordersPerHour
+                  self.targetIncome = targetIncome
+                  self.earned = 0
+                  self.sessionOrders = 0
+                  self.orders = orders
+                  startDate = Date()
+
+                  let attributes = RiderAttributes(startDate: startDate,
+                                                   basePrice: basePrice,
+                                                   ordersPerHour: ordersPerHour)
+                  let state = RiderAttributes.ContentState(
+                      earned: 0,
+                      booked: 0,
+                      orders: orders,
+                      targetIncome: targetIncome,
+                      phase: phaseName(startDate),
+                      updatedAt: .now
+                  )
+
+                  do {
+                      activity = try Activity.request(
+                          attributes: attributes,
+                          content: .init(state: state, staleDate: nil),
+                          pushType: nil
+                      )
+                      isRunning = true
+                      lastEvent = "已开启 " + timeText(Date())
+                      SilentKeeper.shared.start()        // ① 静音音频保活
+                      AudioKeepAlive.shared.attachObservers()
+                      LocationKeeper.shared.start()      // ② 定位保活（弹窗选“使用App时允许”，再去设置改“始终”）
+                      scheduleRefresh()
+                  } catch {
+                      lastError = "创建失败：" + String(describing: error)
+                      lastEvent = "创建失败 " + timeText(Date())
+                  }
+              }
+
+              /// 记一单：真实单量 +1，金额按真实单价校正
+              func recordOrder() {
+                  guard isRunning else { return }
+                  sessionOrders += 1
+                  orders += 1
+                  UserDefaults.standard.set(orders, forKey: "todayOrders")
+                  earned = recalc()
+                  lastEvent = "入账 ¥" + String(format: "%.2f", basePrice) + " " + timeText(Date())
+                  Task { await push() }
+              }
+
+              /// 撤销一单（点错了）
+              func undoOrder() {
+                  guard isRunning, sessionOrders > 0 else { return }
+                  sessionOrders -= 1
+                  orders = max(0, orders - 1)
+                  UserDefaults.standard.set(orders, forKey: "todayOrders")
+                  earned = recalc()
+                  lastEvent = "撤销一单 " + timeText(Date())
+                  Task { await push() }
+              }
+
+              /// 从云端同步后重新读一遍本机数字
+              func reloadFromDisk() {
+                  let ud = UserDefaults.standard
+                  orders = ud.integer(forKey: "todayOrders")
+                  sessionOrders = ud.integer(forKey: "sync.sessionOrders")
+                  earned = recalc()
+                  Task { await push() }
+              }
+
+              /// 打开 App 时立刻对齐一次
+              func refreshNow() {
+                  guard isRunning else { return }
+                  earned = recalc()
+                  Task { await push() }
+              }
+
+              private func scheduleRefresh() {
+                  refreshTask?.cancel()
+                  refreshTask = Task { [weak self] in
+                      while !Task.isCancelled {
+                          try? await Task.sleep(nanoseconds: 3 * 1_000_000_000) // 3 秒涨一次
+                          guard let self else { return }
+                          self.earned = self.recalc()
+                          await self.push()
+                      }
+                  }
+              }
+
+              private func push() async {
+                  guard #available(iOS 16.2, *), let activity else { return }
+                  let now = Date()
+                  let state = RiderAttributes.ContentState(
+                      earned: earned,
+                      booked: bookedNow(),
+                      orders: orders,
+                      targetIncome: targetIncome,
+                      phase: phaseName(now),
+                      updatedAt: now
+                  )
+                  await activity.update(.init(state: state, staleDate: now.addingTimeInterval(900)))
+                  activityCount = Activity<RiderAttributes>.activities.count
+                  lastPushAt = now
+                  PlanStore.shared.note(earned: earned)
+              }
+
+              func stop() async {
+                  guard #available(iOS 16.2, *), let activity else { return }
+                  refreshTask?.cancel()
+                  refreshTask = nil
+                  await activity.end(nil, dismissalPolicy: .immediate)
+                  SilentKeeper.shared.stop()
+                  self.activity = nil
+                  isRunning = false
+                  lastEvent = "已下班 " + timeText(Date())
+              }
+
+              private func timeText(_ d: Date) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "HH:mm:ss"
+                  return f.string(from: d)
+              }
+          }
+          SWIFT_B
+          mkdir -p $(dirname App/SilentKeeper.swift)
+          cat > App/SilentKeeper.swift <<'SWIFT_C'
+          //
+          //  SilentKeeper.swift
+          //  循环播放一段“几乎无声”的音轨，尽量让 App 在后台存活，
+          //  好让灵动岛能持续刷新。注意：iOS 不给第三方后台定时器，
+          //  这条路在部分系统版本上会被挂起——所以岛的界面不依赖它也能看懂。
+          //
+
+          import Foundation
+          import AVFoundation
+
+          final class SilentKeeper {
+
+              static let shared = SilentKeeper()
+              private var player: AVAudioPlayer?
+
+              func start() {
+                  if let player {
+                      if !player.isPlaying { player.play() }
+                      return
+                  }
+                  do {
+                      let session = AVAudioSession.sharedInstance()
+                      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                      try session.setActive(true)
+                  } catch {
+                      // 音频会话失败也不影响前台使用
+                  }
+                  guard let data = Self.tinyWAV() else { return }
+                  player = try? AVAudioPlayer(data: data)
+                  player?.numberOfLoops = -1
+                  player?.volume = 1.0          // 波形本身只有 ±1/32767，等于听不见
+                  player?.prepareToPlay()
+                  player?.play()
+              }
+
+              func stop() {
+                  player?.stop()
+                  player = nil
+              }
+
+              /// 1 秒 44.1kHz 16bit 单声道，振幅 ±1 的极低电平波形（听不见，但不是全零）
+              private static func tinyWAV() -> Data? {
+                  let sampleRate = 44100
+                  let samples = sampleRate
+                  var d = Data()
+                  let dataBytes = samples * 2
+
+                  func le32(_ v: UInt32) {
+                      var x = v.littleEndian
+                      d.append(Data(bytes: &x, count: 4))
+                  }
+                  func le16(_ v: UInt16) {
+                      var x = v.littleEndian
+                      d.append(Data(bytes: &x, count: 2))
+                  }
+
+                  d.append(contentsOf: Array("RIFF".utf8))
+                  le32(UInt32(36 + dataBytes))
+                  d.append(contentsOf: Array("WAVE".utf8))
+                  d.append(contentsOf: Array("fmt ".utf8))
+                  le32(16)
+                  le16(1)                                   // PCM
+                  le16(1)                                   // 单声道
+                  le32(UInt32(sampleRate))
+                  le32(UInt32(sampleRate * 2))              // byte rate
+                  le16(2)                                   // block align
+                  le16(16)                                  // 16 bit
+                  d.append(contentsOf: Array("data".utf8))
+                  le32(UInt32(dataBytes))
+
+                  var pcm = Data(capacity: dataBytes)
+                  for i in 0..<samples {
+                      // 交替 ±1，振幅恒定，不会有低频嗡声
+                      let v: Int16 = (i % 2 == 0) ? 1 : -1
+                      var x = v.littleEndian
+                      pcm.append(Data(bytes: &x, count: 2))
+                  }
+                  d.append(pcm)
+                  return d
+              }
+          }
+          SWIFT_C
+          mkdir -p $(dirname App/AppIntents.swift)
+          cat > App/AppIntents.swift <<'SWIFT_H'
+          //
+          //  AppIntents.swift
+          //  让「记一单」能从灵动岛按钮、桌面小组件、后背轻点两下、Siri 直接触发
+          //
+
+          import Foundation
+          import AppIntents
+          import ActivityKit
+
+          // 这个文件同时编译进 App 和灵动岛扩展：
+          // 扩展里只需要「认得出这个 Intent 类型」（给按钮用），真正干活发生在 App 进程。
+
+          // MARK: - iOS 17：灵动岛 / 锁屏卡片里的按钮（不打开 App）
+
+          @available(iOS 17.0, *)
+          struct AddOrderIntent: LiveActivityIntent {
+
+              static var title: LocalizedStringResource = "记一单"
+              static var description = IntentDescription("接到一单，立刻入账并刷新灵动岛")
+
+              func perform() async throws -> some IntentResult {
+                  #if WIDGET
+                  return .result()
+                  #else
+                  await MainActor.run {
+                      LiveActivityManager.shared.recordOrder()
+                  }
+                  return .result()
+                  #endif
+              }
+          }
+          // MARK: - iOS 16 起：快捷指令 / 后背轻点两下 / Siri
+
+          struct RecordOrderIntent: AppIntent {
+
+              static var title: LocalizedStringResource = "记一单"
+              static var description = IntentDescription("接到一单，立刻入账并刷新灵动岛")
+              static var openAppWhenRun: Bool = false
+
+              func perform() async throws -> some IntentResult {
+                  #if WIDGET
+                  return .result()
+                  #else
+                  await MainActor.run {
+                      LiveActivityManager.shared.recordOrder()
+                  }
+                  return .result()
+                  #endif
+              }
+          }
+          struct UndoOrderIntent: AppIntent {
+
+              static var title: LocalizedStringResource = "撤销一单"
+              static var description = IntentDescription("点错了，把上一单退掉")
+              static var openAppWhenRun: Bool = false
+
+              func perform() async throws -> some IntentResult {
+                  #if WIDGET
+                  return .result()
+                  #else
+                  await MainActor.run {
+                      LiveActivityManager.shared.undoOrder()
+                  }
+                  return .result()
+                  #endif
+              }
+          }
+          // MARK: - 让 Siri / 快捷指令 App 里能直接看到这两条
+
+          #if !WIDGET
+          struct RiderShortcuts: AppShortcutsProvider {
+
+              static var appShortcuts: [AppShortcut] {
+                  AppShortcut(
+                      intent: RecordOrderIntent(),
+                      phrases: [
+                          "用\(.applicationName)记一单",
+                          "\(.applicationName)记一单"
+                      ],
+                      shortTitle: "记一单",
+                      systemImageName: "plus.circle.fill"
+                  )
+              }
+          }
+          #endif
+          SWIFT_H
+          mkdir -p $(dirname App/KeepAlive.swift)
+          cat > App/KeepAlive.swift <<'SWIFT_I'
+          //
+          //  KeepAlive.swift
+          //  两条“让 App 留在后台”的路子：
+          //  1) 音频（SilentKeeper，另有文件）—— 省电，但会被别的 App 的播报打断；
+          //  2) 定位（本文件的 LocationKeeper）—— 稳，代价是耗电和一次“始终允许”的授权。
+          //
+
+          import Foundation
+          import CoreLocation
+          import AVFoundation
+
+          /// 定位常驻：只要开着，系统会持续唤醒 App，灵动岛就能一直刷新
+          final class LocationKeeper: NSObject, ObservableObject, CLLocationManagerDelegate {
+
+              static let shared = LocationKeeper()
+
+              @Published private(set) var isRunning = false
+              @Published private(set) var statusText = "未开启"
+              /// 只给了“使用 App 时允许”，后台会停
+              var needAlwaysHint: Bool {
+                  manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .denied
+              }
+
+              private let manager = CLLocationManager()
+
+              override init() {
+                  super.init()
+                  manager.delegate = self
+                  manager.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+                  manager.distanceFilter = 20
+                  manager.activityType = .otherNavigation
+                  manager.pausesLocationUpdatesAutomatically = false
+              }
+
+              func start() {
+                  manager.allowsBackgroundLocationUpdates = true
+                  switch manager.authorizationStatus {
+                  case .notDetermined:
+                      // 第一步先要“使用期间”，用户点允许后系统才会给“始终”的选项
+                      manager.requestWhenInUseAuthorization()
+                  case .authorizedWhenInUse:
+                      // 已经在用，顺手把“始终”也问了
+                      manager.requestAlwaysAuthorization()
+                      manager.startUpdatingLocation()
+                  case .authorizedAlways:
+                      manager.startUpdatingLocation()
+                  default:
+                      break
+                  }
+                  isRunning = true
+                  updateStatus()
+              }
+
+              func stop() {
+                  manager.stopUpdatingLocation()
+                  isRunning = false
+                  updateStatus()
+              }
+
+              private func updateStatus() {
+                  switch manager.authorizationStatus {
+                  case .authorizedAlways: statusText = "定位常驻 · 已授权"
+                  case .authorizedWhenInUse: statusText = "仅使用期间 · 退到后台会停（建议改成“始终”）"
+                  case .denied: statusText = "定位被拒绝，去设置里打开"
+                  case .notDetermined: statusText = "等你在弹窗里点允许"
+                  default: statusText = "定位不可用"
+                  }
+              }
+
+              func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+                  updateStatus()
+                  if manager.authorizationStatus == .authorizedWhenInUse && isRunning {
+                      // 再要一次“始终”，锁屏才不会断
+                      manager.requestAlwaysAuthorization()
+                  }
+                  if isRunning, manager.authorizationStatus == .authorizedAlways
+                      || manager.authorizationStatus == .authorizedWhenInUse {
+                      manager.startUpdatingLocation()
+                  }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+                  // 一边保活，一边把点攒进轨迹
+                  for loc in locations { TrackStore.shared.add(loc) }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+                  // 忽略，保活失败也不影响前台
+              }
+          }
+
+          /// 音频保活：被打断（美团、蜂鸟的语音播报）后自动续上
+          final class AudioKeepAlive {
+
+              static let shared = AudioKeepAlive()
+              private var observers: [NSObjectProtocol] = []
+
+              func attachObservers() {
+                  guard observers.isEmpty else { return }
+                  let center = NotificationCenter.default
+                  observers.append(center.addObserver(
+                      forName: AVAudioSession.interruptionNotification,
+                      object: nil, queue: .main) { note in
+                          guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                                let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                          if type == .ended {
+                              // 别人播报完了，把自己的音频续上
+                              try? AVAudioSession.sharedInstance().setActive(true)
+                              SilentKeeper.shared.start()
+                          }
+                      })
+                  observers.append(center.addObserver(
+                      forName: AVAudioSession.mediaServicesWereResetNotification,
+                      object: nil, queue: .main) { _ in
+                          SilentKeeper.shared.start()
+                      })
+              }
+          }
+          SWIFT_I
+          mkdir -p $(dirname App/TrackStore.swift)
+          cat > App/TrackStore.swift <<'SWIFT_J'
+          //
+          //  TrackStore.swift
+          //  跑单轨迹：把定位点攒起来，画成一条线。只存在这台手机上，不上传。
+          //
+
+          import Foundation
+          import CoreLocation
+          import Combine
+
+          struct TrackStop: Identifiable, Codable, Equatable {
+              var id = UUID()
+              var lat: Double
+              var lon: Double
+              var start: Date
+              var end: Date
+
+              var coordinate: CLLocationCoordinate2D {
+                  CLLocationCoordinate2D(latitude: lat, longitude: lon)
+              }
+              var minutes: Int { max(1, Int(end.timeIntervalSince(start) / 60)) }
+              var text: String { "\(minutes) 分钟" }
+              var short: String { "\(minutes)′" }
+          }
+
+          final class TrackStore: ObservableObject {
+
+              static let shared = TrackStore()
+
+              @Published private(set) var points: [CLLocationCoordinate2D] = []
+              @Published private(set) var distance: Double = 0        // 米
+              @Published private(set) var today: String = TrackStore.dayKey()
+              @Published private(set) var stops: [TrackStop] = []
+
+              private let stopsKey = "track.stops.v1"
+              private let pointsKey = "track.points.v1"
+              private let distKey = "track.distance.v1"
+              private let dayKey = "track.day.v1"
+              private var unsaved = 0
+
+              // 停留判定：40 米内赖够 3 分钟算一次停留
+              private var anchor: CLLocation?
+              private var anchorTime: Date?
+              private var openStopIndex: Int?
+
+              private init() {
+                  rolloverIfNeeded()
+                  load()
+              }
+
+              // MARK: - 写入
+
+              func add(_ loc: CLLocation) {
+                  rolloverIfNeeded()
+                  guard loc.horizontalAccuracy > 0, loc.horizontalAccuracy < 80 else { return }
+                  rolloverIfNeeded()
+                  let c = loc.coordinate
+                  if let last = points.last {
+                      let d = CLLocation(latitude: last.latitude, longitude: last.longitude).distance(from: loc)
+                      if d < 25 { return }                 // 原地抖动不算
+                      guard d < 800 else { return }        // 一次跳太远，是定位漂移
+                      distance += d
+                  }
+                  points.append(c)
+                  if points.count > 5000 { points.removeFirst(points.count - 5000) }
+                  trackStop(loc)
+                  unsaved += 1
+                  if unsaved >= 4 { save(); unsaved = 0 }
+              }
+
+              func clear() {
+                  points = []
+                  stops = []
+                  distance = 0
+                  unsaved = 0
+                  anchor = nil
+                  anchorTime = nil
+                  openStopIndex = nil
+                  save()
+              }
+
+              /// 停留：40 米范围内待够 3 分钟，就记成一处停留，走开时封口
+              private func trackStop(_ loc: CLLocation) {
+                  let now = loc.timestamp
+                  guard let a = anchor, let aTime = anchorTime else {
+                      anchor = loc
+                      anchorTime = now
+                      return
+                  }
+                  if loc.distance(from: a) < 40 {
+                      guard now.timeIntervalSince(aTime) >= 180 else { return }
+                      if let i = openStopIndex, i < stops.count {
+                          stops[i].end = now
+                          stops[i].lat = (stops[i].lat + loc.coordinate.latitude) / 2
+                          stops[i].lon = (stops[i].lon + loc.coordinate.longitude) / 2
+                      } else {
+                          stops.append(TrackStop(lat: loc.coordinate.latitude,
+                                                 lon: loc.coordinate.longitude,
+                                                 start: aTime, end: now))
+                          openStopIndex = stops.count - 1
+                      }
+                      unsaved += 1
+                      if unsaved >= 2 { save(); unsaved = 0 }
+                  } else {
+                      openStopIndex = nil
+                      anchor = loc
+                      anchorTime = now
+                  }
+              }
+
+              // MARK: - 展示
+
+              var kmText: String { String(format: "%.1f", distance / 1000) }
+              var countText: String { "\(points.count) 个点" }
+              var hasTrack: Bool { points.count > 1 }
+              var stopCountText: String { "\(stops.count) 处" }
+
+              // MARK: - 存盘
+
+              private static func dayKey() -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyy-MM-dd"
+                  return f.string(from: Date())
+              }
+
+              private func rolloverIfNeeded() {
+                  let key = Self.dayKey()
+                  if let saved = UserDefaults.standard.string(forKey: dayKey), saved != key {
+                      points = []
+                      stops = []
+                      distance = 0
+                      openStopIndex = nil
+                      save()
+                  }
+                  UserDefaults.standard.set(key, forKey: dayKey)
+                  today = key
+              }
+
+              private func save() {
+                  let arr: [[Double]] = points.map { [$0.latitude, $0.longitude] }
+                  UserDefaults.standard.set(arr, forKey: pointsKey)
+                  UserDefaults.standard.set(distance, forKey: distKey)
+                  if let data = try? JSONEncoder().encode(stops) {
+                      UserDefaults.standard.set(data, forKey: stopsKey)
+                  }
+              }
+
+              private func load() {
+                  if let arr = UserDefaults.standard.array(forKey: pointsKey) as? [[Double]] {
+                      points = arr.compactMap { p in
+                          guard p.count == 2 else { return nil }
+                          return CLLocationCoordinate2D(latitude: p[0], longitude: p[1])
+                      }
+                  }
+                  distance = UserDefaults.standard.double(forKey: distKey)
+                  if let data = UserDefaults.standard.data(forKey: stopsKey),
+                     let list = try? JSONDecoder().decode([TrackStop].self, from: data) {
+                      stops = list
+                  }
+              }
+          }
+          SWIFT_J
+          mkdir -p $(dirname App/RouteMapView.swift)
+          cat > App/RouteMapView.swift <<'SWIFT_K'
+          //
+          //  RouteMapView.swift
+          //  轨迹地图：橙色一条线 + 出发/现在两个点，自动缩放到整条轨迹
+          //
+
+          import SwiftUI
+          import MapKit
+
+          struct RouteMapView: UIViewRepresentable {
+
+              var points: [CLLocationCoordinate2D]
+              var stops: [TrackStop] = []
+              var interactive: Bool = true
+
+              func makeUIView(context: Context) -> MKMapView {
+                  let map = MKMapView()
+                  map.delegate = context.coordinator
+                  map.isZoomEnabled = interactive
+                  map.isScrollEnabled = interactive
+                  map.isRotateEnabled = false
+                  map.isPitchEnabled = false
+                  map.showsCompass = false
+                  map.showsScale = false
+                  map.pointOfInterestFilter = .excludingAll
+                  return map
+              }
+
+              func updateUIView(_ map: MKMapView, context: Context) {
+                  let stamp = points.count * 1000 + stops.count * 7 + (stops.last.map { Int($0.end.timeIntervalSince1970) % 997 } ?? 0)
+                  guard context.coordinator.stamp != stamp else { return }
+                  context.coordinator.stamp = stamp
+
+                  map.removeOverlays(map.overlays)
+                  for a in map.annotations where !(a is MKUserLocation) { map.removeAnnotation(a) }
+
+                  guard let first = points.first else { return }
+
+                  if points.count > 1 {
+                      let line = MKPolyline(coordinates: points, count: points.count)
+                      map.addOverlay(line)
+                      map.setVisibleMapRect(line.boundingMapRect,
+                                            edgePadding: UIEdgeInsets(top: 28, left: 28, bottom: 28, right: 28),
+                                            animated: false)
+                  } else {
+                      map.setRegion(MKCoordinateRegion(center: first,
+                                                       latitudinalMeters: 900,
+                                                       longitudinalMeters: 900),
+                                    animated: false)
+                  }
+
+                  for st in stops {
+                      let pin = StopAnnotation()
+                      pin.coordinate = st.coordinate
+                      pin.title = "停了 " + st.text
+                      pin.duration = st.short
+                      map.addAnnotation(pin)
+                  }
+
+                  let start = MKPointAnnotation()
+                  start.coordinate = first
+                  start.title = "出发"
+                  map.addAnnotation(start)
+
+                  if let last = points.last, points.count > 1 {
+                      let now = MKPointAnnotation()
+                      now.coordinate = last
+                      now.title = "现在"
+                      map.addAnnotation(now)
+                  }
+              }
+
+              func makeCoordinator() -> Coordinator { Coordinator() }
+
+              final class StopAnnotation: MKPointAnnotation {
+                  var duration: String = ""
+              }
+
+              final class Coordinator: NSObject, MKMapViewDelegate {
+                  var stamp = -1
+
+                  func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+                      if let line = overlay as? MKPolyline {
+                          let r = MKPolylineRenderer(polyline: line)
+                          r.strokeColor = UIColor.systemOrange
+                          r.lineWidth = 4
+                          r.lineJoin = .round
+                          r.lineCap = .round
+                          return r
+                      }
+                      return MKOverlayRenderer(overlay: overlay)
+                  }
+
+                  func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+                      guard !(annotation is MKUserLocation) else { return nil }
+
+                      if let stop = annotation as? StopAnnotation {
+                          let id = "stop"
+                          let v = mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView
+                              ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: id)
+                          v.annotation = annotation
+                          v.markerTintColor = .systemBlue
+                          v.glyphText = stop.duration
+                          v.glyphTintColor = .white
+                          v.displayPriority = .required
+                          v.canShowCallout = false
+                          return v
+                      }
+
+                      let id = "pin"
+                      let v = mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView
+                          ?? MKMarkerAnnotationView(annotation: annotation, reuseIdentifier: id)
+                      v.annotation = annotation
+                      v.markerTintColor = annotation.title == "出发" ? .systemGray : .systemOrange
+                      v.displayPriority = .required
+                      return v
+                  }
+              }
+          }
+
+          /// 全屏看轨迹
+          struct RoutePage: View {
+              @ObservedObject private var track = TrackStore.shared
+
+              var body: some View {
+                  VStack(spacing: 0) {
+                      if track.points.isEmpty {
+                          VStack(spacing: 10) {
+                              Image(systemName: "map")
+                                  .font(.system(size: 34))
+                                  .foregroundStyle(.secondary)
+                              Text("今天还没有轨迹")
+                                  .foregroundStyle(.secondary)
+                              Text("点上班、带着手机跑起来，这里就会画出路线。")
+                                  .font(.footnote)
+                                  .foregroundStyle(.secondary)
+                          }
+                          .frame(maxWidth: .infinity, maxHeight: .infinity)
+                      } else {
+                          RouteMapView(points: track.points, stops: track.stops)
+                              .ignoresSafeArea(edges: .bottom)
+                      }
+
+                      ScrollView(.horizontal, showsIndicators: false) {
+                          HStack(spacing: 14) {
+                              stat("今日里程", track.kmText + " km")
+                              Divider().frame(height: 26)
+                              stat("轨迹点", track.countText)
+                              Divider().frame(height: 26)
+                              stat("停留", track.stopCountText)
+                              Spacer(minLength: 0)
+                          }
+                          .padding(.horizontal, 16)
+                      }
+                      .padding(.vertical, 12)
+                      .background(.bar)
+
+                      if !track.stops.isEmpty {
+                          List(track.stops.reversed()) { st in
+                              HStack(spacing: 10) {
+                                  Image(systemName: "pause.circle.fill")
+                                      .foregroundStyle(.blue)
+                                  VStack(alignment: .leading, spacing: 2) {
+                                      Text("停留 " + st.text)
+                                          .font(.subheadline.weight(.semibold))
+                                      Text(timeText(st.start) + " – " + timeText(st.end))
+                                          .font(.caption)
+                                          .foregroundStyle(.secondary)
+                                  }
+                                  Spacer(minLength: 0)
+                                  Text(String(format: "%.5f, %.5f", st.lat, st.lon))
+                                      .font(.caption2)
+                                      .foregroundStyle(.tertiary)
+                              }
+                          }
+                          .listStyle(.plain)
+                          .frame(maxHeight: 170)
+                      }
+                  }
+                  .navigationTitle("今日轨迹")
+                  .navigationBarTitleDisplayMode(.inline)
+              }
+
+              private func timeText(_ d: Date) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "HH:mm"
+                  return f.string(from: d)
+              }
+
+              private func stat(_ title: String, _ value: String) -> some View {
+                  VStack(alignment: .leading, spacing: 1) {
+                      Text(title)
+                          .font(.caption2)
+                          .foregroundStyle(.secondary)
+                      Text(value)
+                          .font(.subheadline.weight(.semibold))
+                          .monospacedDigit()
+                          .foregroundStyle(.orange)
+                  }
+              }
+          }
+          SWIFT_K
+          mkdir -p $(dirname App/PlanStore.swift)
+          cat > App/PlanStore.swift <<'SWIFT_L'
+          //
+          //  PlanStore.swift
+          //  开销计划：把每月固定花销 + 想买的东西录进来，
+          //  每天赚到的钱自动按「账单 → 心愿 → 自由花」排好队。
+          //
+
+          import Foundation
+          import Combine
+
+          struct Bill: Identifiable, Codable, Equatable {
+              var id = UUID()
+              var name: String
+              var amount: Double
+              var day: Int = 1
+          }
+
+          struct Wish: Identifiable, Codable, Equatable {
+              var id = UUID()
+              var name: String
+              var price: Double
+              var priority: Int = 1
+          }
+
+          struct WishLine: Identifiable {
+              let id: UUID
+              let wish: Wish
+              let got: Double
+              let daysLeft: Int?
+              var progress: Double { wish.price <= 0 ? 1 : min(got / wish.price, 1) }
+              var remain: Double { max(wish.price - got, 0) }
+          }
+
+          struct DayPlan {
+              var bills: Double = 0
+              var wish: Double = 0
+              var free: Double = 0
+              var wishName: String = ""
+          }
+
+          final class PlanStore: ObservableObject {
+
+              static let shared = PlanStore()
+
+              @Published var bills: [Bill] = []
+              @Published var wishes: [Wish] = []
+              @Published private(set) var pool: Double = 0          // 攒下来、还没花进心愿的钱
+
+              private let billsKey = "plan.bills.v1"
+              private let wishesKey = "plan.wishes.v1"
+              private let poolKey = "plan.pool.v1"
+              private let logKey = "plan.log.v1"
+              private let dayKey = "plan.lastday.v1"
+              private var log: [String: Double] = [:]
+
+              private init() {
+                  load()
+                  settle()
+              }
+
+              // MARK: - 算账
+
+              /// 每月固定开销合计
+              var monthlyBills: Double { bills.reduce(0) { $0 + $1.amount } }
+
+              /// 摊到每天要留多少
+              var dailyBillShare: Double { monthlyBills / 30 }
+
+              var dailyTarget: Double {
+                  let v = UserDefaults.standard.double(forKey: "targetIncome")
+                  return v > 0 ? v : 180
+              }
+
+              /// 每天大概能剩下多少（目标收入 − 每日份子）
+              var dailySurplus: Double { max(dailyTarget - dailyBillShare, 0) }
+
+              var sortedWishes: [Wish] { wishes.sorted { $0.priority < $1.priority } }
+
+              /// 今天这笔钱怎么分
+              func plan(forToday amount: Double) -> DayPlan {
+                  var left = max(amount, 0)
+                  var p = DayPlan()
+                  p.bills = min(left, dailyBillShare)
+                  left -= p.bills
+
+                  var poolLeft = pool
+                  for w in sortedWishes {
+                      let stillNeed = max(w.price - min(poolLeft, w.price), 0)
+                      poolLeft = max(poolLeft - w.price, 0)
+                      guard stillNeed > 0, left > 0 else { continue }
+                      let give = min(left, stillNeed)
+                      p.wish += give
+                      p.wishName = w.name
+                      left -= give
+                      break
+                  }
+                  p.free = left
+                  return p
+              }
+
+              /// 心愿进度：池子从优先级高的开始依次填
+              func wishLines() -> [WishLine] {
+                  var left = pool
+                  var out: [WishLine] = []
+                  for w in sortedWishes {
+                      let got = min(left, w.price)
+                      left = max(left - w.price, 0)
+                      var days: Int? = nil
+                      if w.price > got, dailySurplus > 0 {
+                          days = Int(ceil((w.price - got) / dailySurplus))
+                      }
+                      out.append(WishLine(id: w.id, wish: w, got: got, daysLeft: days))
+                  }
+                  return out
+              }
+
+              /// 心愿全部买完、还剩多少自由钱
+              var freeAfterWishes: Double { max(pool - wishes.reduce(0) { $0 + $1.price }, 0) }
+
+              // MARK: - 记账
+
+              /// App 每次刷新收入时喂进来，按天记下当天最高值
+              func note(earned: Double) {
+                  let k = Self.key(Date())
+                  if earned > (log[k] ?? 0) {
+                      log[k] = earned
+                      save()
+                  }
+              }
+
+              /// 跨天了：把过去每天的结余累进池子
+              func settle() {
+                  let today = Self.key(Date())
+                  guard let last = UserDefaults.standard.string(forKey: dayKey) else {
+                      UserDefaults.standard.set(today, forKey: dayKey)
+                      save()
+                      return
+                  }
+                  if last == today { return }
+
+                  var cursor = Self.date(from: last) ?? Date()
+                  var guardCount = 0
+                  while Self.key(cursor) != today && guardCount < 400 {
+                      let k = Self.key(cursor)
+                      if let earn = log[k] {
+                          pool += max(earn - dailyBillShare, 0)
+                      }
+                      cursor = Calendar.current.date(byAdding: .day, value: 1, to: cursor) ?? Date()
+                      guardCount += 1
+                  }
+                  UserDefaults.standard.set(today, forKey: dayKey)
+                  save()
+              }
+
+              // MARK: - 增删
+
+              func addBill(_ b: Bill) { bills.append(b); save() }
+              func removeBill(at offsets: IndexSet) { bills.remove(atOffsets: offsets); save() }
+              func addWish(_ w: Wish) {
+                  var n = w
+                  n.priority = (wishes.map { $0.priority }.max() ?? 0) + 1
+                  wishes.append(n); save()
+              }
+              func removeWish(at offsets: IndexSet) { wishes.remove(atOffsets: offsets); save() }
+
+              func resetPool() { pool = 0; save() }
+
+              /// 从云端 json 盖下来（和安卓端共用一份数据）
+              func applyRemote(pool newPool: Double, bills newBills: [Bill], wishes newWishes: [Wish]) {
+                  if !newBills.isEmpty { bills = newBills }
+                  if !newWishes.isEmpty { wishes = newWishes }
+                  pool = newPool
+                  save()
+              }
+
+              // MARK: - 存盘
+
+              private static func key(_ d: Date) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyy-MM-dd"
+                  return f.string(from: d)
+              }
+
+              private static func date(from key: String) -> Date? {
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyy-MM-dd"
+                  return f.date(from: key)
+              }
+
+              private func load() {
+                  let ud = UserDefaults.standard
+                  if let d = ud.data(forKey: billsKey), let v = try? JSONDecoder().decode([Bill].self, from: d) { bills = v }
+                  if let d = ud.data(forKey: wishesKey), let v = try? JSONDecoder().decode([Wish].self, from: d) { wishes = v }
+                  if let d = ud.data(forKey: logKey), let v = try? JSONDecoder().decode([String: Double].self, from: d) { log = v }
+                  pool = ud.double(forKey: poolKey)
+              }
+
+              private func save() {
+                  let ud = UserDefaults.standard
+                  if let d = try? JSONEncoder().encode(bills) { ud.set(d, forKey: billsKey) }
+                  if let d = try? JSONEncoder().encode(wishes) { ud.set(d, forKey: wishesKey) }
+                  if let d = try? JSONEncoder().encode(log) { ud.set(d, forKey: logKey) }
+                  ud.set(pool, forKey: poolKey)
+              }
+          }
+          SWIFT_L
+          mkdir -p $(dirname App/PlanView.swift)
+          cat > App/PlanView.swift <<'SWIFT_M'
+          //
+          //  PlanView.swift
+          //  开销计划：固定账单 + 心愿单 + 今天的钱怎么分
+          //
+
+          import SwiftUI
+
+          struct PlanView: View {
+
+              @ObservedObject private var plan = PlanStore.shared
+              @ObservedObject private var manager = LiveActivityManager.shared
+
+              @State private var showAddBill = false
+              @State private var showAddWish = false
+
+              private var today: DayPlan { plan.plan(forToday: manager.earned) }
+
+              var body: some View {
+                  Form {
+                      Section {
+                          HStack(alignment: .top, spacing: 16) {
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text("每月固定开销").font(.caption).foregroundStyle(.secondary)
+                                  Text("¥" + money0(plan.monthlyBills))
+                                      .font(.system(size: 26, weight: .heavy, design: .rounded))
+                                      .monospacedDigit()
+                                      .foregroundStyle(.primary)
+                                  Text("每天要留 ¥" + money1(plan.dailyBillShare))
+                                      .font(.caption)
+                                      .foregroundStyle(.secondary)
+                              }
+                              Spacer(minLength: 0)
+                              VStack(alignment: .trailing, spacing: 2) {
+                                  Text("可支配池").font(.caption).foregroundStyle(.secondary)
+                                  Text("¥" + money1(plan.pool))
+                                      .font(.system(size: 26, weight: .heavy, design: .rounded))
+                                      .monospacedDigit()
+                                      .foregroundStyle(.green)
+                                  Text("一天剩 ¥" + money1(plan.dailySurplus))
+                                      .font(.caption)
+                                      .foregroundStyle(.secondary)
+                              }
+                          }
+                      } header: {
+                          Text("总览")
+                      }
+
+                      Section {
+                          AllocationBar(bills: today.bills, wish: today.wish, free: today.free)
+                              .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 6, trailing: 16))
+
+                          HStack(spacing: 6) {
+                              dot(.orange); Text("账单 ¥" + money1(today.bills))
+                              Spacer()
+                              dot(.blue); Text("心愿 ¥" + money1(today.wish))
+                              Spacer()
+                              dot(.green); Text("自由 ¥" + money1(today.free))
+                          }
+                          .font(.caption)
+                          .foregroundStyle(.secondary)
+
+                          if !today.wishName.isEmpty {
+                              Text("今天这笔钱，先扣房租水电那类份子钱，再给「\(today.wishName)」攒 ¥\(money1(today.wish))。")
+                                  .font(.footnote)
+                                  .foregroundStyle(.secondary)
+                          }
+                      } header: {
+                          Text("今天的 ¥\(money1(manager.earned)) 怎么分")
+                      } footer: {
+                          Text("顺序固定：先留出当月固定开销的日份子，再按优先级填心愿，剩下的才是能随便花的。")
+                              .font(.footnote)
+                      }
+
+                      Section {
+                          ForEach(plan.bills) { b in
+                              HStack {
+                                  VStack(alignment: .leading, spacing: 2) {
+                                      Text(b.name)
+                                      Text("每月 \(b.day) 号")
+                                          .font(.caption)
+                                          .foregroundStyle(.secondary)
+                                  }
+                                  Spacer(minLength: 0)
+                                  Text("¥" + money1(b.amount))
+                                      .monospacedDigit()
+                              }
+                          }
+                          .onDelete { plan.removeBill(at: $0) }
+
+                          Button {
+                              showAddBill = true
+                          } label: {
+                              Label("加一笔固定开销", systemImage: "plus.circle.fill")
+                          }
+                      } header: {
+                          Text("每月固定开销")
+                      } footer: {
+                          Text("房租、水电网、话费、还款、烟钱饭钱……粗略估算就行，按月填。")
+                              .font(.footnote)
+                      }
+
+                      Section {
+                          ForEach(plan.wishLines()) { line in
+                              VStack(alignment: .leading, spacing: 6) {
+                                  HStack {
+                                      Text(line.wish.name)
+                                      Spacer(minLength: 0)
+                                      Text("¥" + money1(line.got) + " / " + money1(line.wish.price))
+                                          .font(.caption)
+                                          .monospacedDigit()
+                                          .foregroundStyle(.secondary)
+                                  }
+                                  ProgressView(value: line.progress)
+                                      .tint(line.progress >= 1 ? .green : .blue)
+                                  Text(line.progress >= 1
+                                       ? "攒够了，可以下单了"
+                                       : "还差 ¥\(money1(line.remain))" + (line.daysLeft.map { " · 照这个速度约 \($0) 天" } ?? ""))
+                                      .font(.caption2)
+                                      .foregroundStyle(line.progress >= 1 ? .green : .secondary)
+                              }
+                              .padding(.vertical, 2)
+                          }
+                          .onDelete { idx in
+                              let ids = plan.wishLines().map { $0.id }
+                              var real = IndexSet()
+                              for i in idx { if i < ids.count, let k = plan.wishes.firstIndex(where: { $0.id == ids[i] }) { real.insert(k) } }
+                              plan.removeWish(at: real)
+                          }
+
+                          Button {
+                              showAddWish = true
+                          } label: {
+                              Label("想买点什么", systemImage: "plus.circle.fill")
+                          }
+                      } header: {
+                          Text("想买的东西")
+                      } footer: {
+                          Text("池子里的钱只会按顺序填最上面那个，买完自动填下一个。优先级按添加顺序排。")
+                              .font(.footnote)
+                      }
+
+                      Section {
+                          Button(role: .destructive) {
+                              plan.resetPool()
+                          } label: {
+                              Text("清空可支配池（重新开始攒）")
+                          }
+                      } footer: {
+                          Text("每天零点后，当天赚的钱减去日份子，剩下的自动进可支配池。没开 App 的那天不计。")
+                              .font(.footnote)
+                      }
+                  }
+                  .navigationTitle("开销计划")
+                  .navigationBarTitleDisplayMode(.inline)
+                  .onAppear { plan.settle() }
+                  .sheet(isPresented: $showAddBill) {
+                      AddBillSheet { plan.addBill($0) }
+                  }
+                  .sheet(isPresented: $showAddWish) {
+                      AddWishSheet { plan.addWish($0) }
+                  }
+              }
+
+              private func dot(_ c: Color) -> some View {
+                  Circle().fill(c).frame(width: 7, height: 7)
+              }
+
+              private func money0(_ v: Double) -> String { String(format: "%.0f", v) }
+              private func money1(_ v: Double) -> String { String(format: "%.1f", v) }
+          }
+
+          /// 三段分配条
+          struct AllocationBar: View {
+              var bills: Double
+              var wish: Double
+              var free: Double
+
+              var body: some View {
+                  GeometryReader { geo in
+                      let total = max(bills + wish + free, 0.001)
+                      HStack(spacing: 2) {
+                          RoundedRectangle(cornerRadius: 4).fill(Color.orange)
+                              .frame(width: max(geo.size.width * bills / total, bills > 0 ? 3 : 0))
+                          RoundedRectangle(cornerRadius: 4).fill(Color.blue)
+                              .frame(width: max(geo.size.width * wish / total, wish > 0 ? 3 : 0))
+                          RoundedRectangle(cornerRadius: 4).fill(Color.green)
+                              .frame(width: max(geo.size.width * free / total, free > 0 ? 3 : 0))
+                      }
+                  }
+                  .frame(height: 12)
+              }
+          }
+
+          // MARK: - 添加账单
+
+          struct AddBillSheet: View {
+              @Environment(\.dismiss) private var dismiss
+              var onAdd: (Bill) -> Void
+
+              @State private var name = ""
+              @State private var amountText = ""
+              @State private var dayText = "1"
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("这一笔是什么") {
+                              TextField("房租 / 水电网 / 话费 / 还款…", text: $name)
+                          }
+                          Section("多少钱、每月几号") {
+                              HStack {
+                                  Text("金额")
+                                  Spacer()
+                                  TextField("0", text: $amountText)
+                                      .keyboardType(.decimalPad)
+                                      .multilineTextAlignment(.trailing)
+                              }
+                              HStack {
+                                  Text("每月几号")
+                                  Spacer()
+                                  TextField("1", text: $dayText)
+                                      .keyboardType(.numberPad)
+                                      .multilineTextAlignment(.trailing)
+                              }
+                          }
+                      }
+                      .navigationTitle("加一笔开销")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("取消") { dismiss() }
+                          }
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("存") {
+                                  let amount = Double(amountText) ?? 0
+                                  let day = min(max(Int(dayText) ?? 1, 1), 31)
+                                  if !name.isEmpty, amount > 0 {
+                                      onAdd(Bill(name: name, amount: amount, day: day))
+                                  }
+                                  dismiss()
+                              }
+                              .disabled(name.isEmpty || (Double(amountText) ?? 0) <= 0)
+                          }
+                      }
+                  }
+              }
+          }
+
+          // MARK: - 添加心愿
+
+          struct AddWishSheet: View {
+              @Environment(\.dismiss) private var dismiss
+              var onAdd: (Wish) -> Void
+
+              @State private var name = ""
+              @State private var priceText = ""
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("想买什么") {
+                              TextField("手机 / 电动车 / 鞋 / 电饭锅…", text: $name)
+                          }
+                          Section("多少钱") {
+                              HStack {
+                                  Text("价格")
+                                  Spacer()
+                                  TextField("0", text: $priceText)
+                                      .keyboardType(.decimalPad)
+                                      .multilineTextAlignment(.trailing)
+                              }
+                          }
+                      }
+                      .navigationTitle("加一个心愿")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("取消") { dismiss() }
+                          }
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("存") {
+                                  let price = Double(priceText) ?? 0
+                                  if !name.isEmpty, price > 0 {
+                                      onAdd(Wish(name: name, price: price))
+                                  }
+                                  dismiss()
+                              }
+                              .disabled(name.isEmpty || (Double(priceText) ?? 0) <= 0)
+                          }
+                      }
+                  }
+              }
+          }
+          SWIFT_M
+          mkdir -p $(dirname App/RemoteConfig.swift)
+          cat > App/RemoteConfig.swift <<'SWIFT_N'
+          //
+          //  RemoteConfig.swift
+          //  远程配置：起步价、每小时单量、目标收入、各时段倍率都从 GitHub 上的一份 json 读。
+          //  以后调数字不用重新装 App，改 json 就行。
+          //
+
+          import Foundation
+          import Combine
+
+          struct RemoteConfig: Codable {
+              var version: String?
+              var note: String?
+              var basePrice: Double?
+              var ordersPerHour: Double?
+              var targetIncome: Double?
+              var factorMorning: Double?
+              var factorNoon: Double?
+              var factorEvening: Double?
+              var factorNight: Double?
+              var factorOther: Double?
+          }
+
+          final class ConfigCenter: ObservableObject {
+
+              static let shared = ConfigCenter()
+
+              /// 仓库是公开的。raw 在国内经常连不上，先用 jsDelivr 这个国内能通的镜像，再退回去
+              static let urls = [
+                  "https://cdn.jsdelivr.net/gh/vvhjk123/rider@main/config.json",
+                  "https://raw.githubusercontent.com/vvhjk123/rider/main/config.json"
+              ]
+              static let url = urls[0]
+
+              @Published private(set) var note: String = ""
+              @Published private(set) var remoteVersion: String = ""
+              @Published private(set) var lastSync: Date?
+              @Published private(set) var lastError: String?
+              @Published private(set) var syncing = false
+
+              private init() {
+                  if let t = UserDefaults.standard.object(forKey: "cfg.lastSync") as? Date {
+                      lastSync = t
+                  }
+                  note = UserDefaults.standard.string(forKey: "cfg.note") ?? ""
+                  remoteVersion = UserDefaults.standard.string(forKey: "cfg.version") ?? ""
+              }
+
+              func sync() {
+                  syncing = true
+                  lastError = nil
+                  trySource(0)
+              }
+
+              private func trySource(_ index: Int) {
+                  guard index < Self.urls.count else {
+                      syncing = false
+                      lastError = "两个源都不通：换 Wi-Fi 或开代理再试"
+                      return
+                  }
+                  guard let u = URL(string: Self.urls[index]) else { trySource(index + 1); return }
+                  var req = URLRequest(url: u)
+                  req.cachePolicy = .reloadIgnoringLocalCacheData
+                  req.timeoutInterval = 10
+                  URLSession.shared.dataTask(with: req) { data, _, err in
+                      DispatchQueue.main.async {
+                          if err != nil || data == nil {
+                              self.trySource(index + 1)
+                              return
+                          }
+                          guard let data = data,
+                                let cfg = try? JSONDecoder().decode(RemoteConfig.self, from: data) else {
+                              self.trySource(index + 1)
+                              return
+                          }
+                          self.syncing = false
+                          self.apply(cfg)
+                      }
+                  }.resume()
+              }
+
+              private func apply(_ cfg: RemoteConfig) {
+                  let ud = UserDefaults.standard
+                  if let v = cfg.basePrice, v > 0 { ud.set(v, forKey: "basePrice") }
+                  if let v = cfg.ordersPerHour, v > 0 { ud.set(v, forKey: "ordersPerHour") }
+                  if let v = cfg.targetIncome, v > 0 { ud.set(v, forKey: "targetIncome") }
+                  if let v = cfg.factorMorning { ud.set(v, forKey: "factorMorning") }
+                  if let v = cfg.factorNoon { ud.set(v, forKey: "factorNoon") }
+                  if let v = cfg.factorEvening { ud.set(v, forKey: "factorEvening") }
+                  if let v = cfg.factorNight { ud.set(v, forKey: "factorNight") }
+                  if let v = cfg.factorOther { ud.set(v, forKey: "factorOther") }
+
+                  ud.set(cfg.note ?? "", forKey: "cfg.note")
+                  ud.set(cfg.version ?? "", forKey: "cfg.version")
+                  ud.set(Date(), forKey: "cfg.lastSync")
+
+                  note = cfg.note ?? ""
+                  remoteVersion = cfg.version ?? ""
+                  lastSync = Date()
+                  objectWillChange.send()
+              }
+
+              var syncText: String {
+                  guard let d = lastSync else { return "还没同步过" }
+                  let f = DateFormatter()
+                  f.dateFormat = "MM-dd HH:mm"
+                  return "上次同步 " + f.string(from: d)
+              }
+          }
+          SWIFT_N
+          mkdir -p $(dirname App/SyncRemote.swift)
+          cat > App/SyncRemote.swift <<'SWIFT_O'
+          //
+          //  SyncRemote.swift
+          //  骑手端 → 站长端：把自己这一天的状态上传到仓库 riders/<昵称>.json。
+          //  站长在安卓端「滴答站长」里能看到所有人的单量、收入、轨迹、停留，并能批请假。
+          //
+
+          import Foundation
+          import Combine
+          import CoreLocation
+          import UIKit
+
+          final class SyncRemote: ObservableObject {
+
+              static let shared = SyncRemote()
+              static let folder = "riders"
+
+              @Published var token: String = UserDefaults.standard.string(forKey: "gh.token") ?? "" {
+                  didSet { UserDefaults.standard.set(token, forKey: "gh.token") }
+              }
+              @Published var repo: String = UserDefaults.standard.string(forKey: "gh.repo") ?? "vvhjk123/rider" {
+                  didSet { UserDefaults.standard.set(repo, forKey: "gh.repo") }
+              }
+              @Published var riderName: String = UserDefaults.standard.string(forKey: "riderName") ?? "" {
+                  didSet { UserDefaults.standard.set(riderName, forKey: "riderName") }
+              }
+              @Published private(set) var busy = false
+              @Published private(set) var message = "还没上报过"
+              @Published var autoOn: Bool = (UserDefaults.standard.object(forKey: "auto.on") as? Bool) ?? true {
+                  didSet { UserDefaults.standard.set(autoOn, forKey: "auto.on") }
+              }
+              @Published private(set) var lastAutoAt: Date? = UserDefaults.standard.object(forKey: "auto.last") as? Date
+              @Published private(set) var autoError: String = ""
+              @Published private(set) var netReport: String = ""
+
+              @Published private(set) var leaveStatus = UserDefaults.standard.string(forKey: "leave.status") ?? ""
+              @Published private(set) var leaveNote = UserDefaults.standard.string(forKey: "leave.note") ?? ""
+
+              private var ticker: DispatchSourceTimer?
+
+              private init() {}
+
+              var safeName: String {
+                  let n = riderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                  if n.isEmpty { return "骑手1" }
+                  let bad = CharacterSet(charactersIn: "/\\:*?\"<>| ")
+                  return n.components(separatedBy: bad).joined(separator: "_")
+              }
+
+              private var apiURL: URL? {
+                  let r = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+                  guard r.contains("/"), !token.isEmpty else { return nil }
+                  return URL(string: "https://api.github.com/repos/\(r)/contents/\(Self.folder)/\(safeName).json")
+              }
+
+              private var headers: [String: String] {
+                  ["Authorization": "Bearer \(token)",
+                   "Accept": "application/vnd.github+json",
+                   "X-GitHub-Api-Version": "2022-11-28"]
+              }
+
+              /// 打包成站长端能读的 json
+              @MainActor func snapshot(manager: LiveActivityManager, track: TrackStore) -> [String: Any] {
+                  let ud = UserDefaults.standard
+                  let plan = PlanStore.shared
+                  var j: [String: Any] = [:]
+                  j["app"] = "dida"
+                  j["role"] = "rider"
+                  j["name"] = safeName
+                  j["updatedAt"] = Int(Date().timeIntervalSince1970 * 1000)
+                  j["basePrice"] = ud.double(forKey: "basePrice") > 0 ? ud.double(forKey: "basePrice") : 2.5
+                  j["perHour"] = ud.double(forKey: "ordersPerHour") > 0 ? ud.double(forKey: "ordersPerHour") : 6.0
+                  j["target"] = ud.double(forKey: "targetIncome") > 0 ? ud.double(forKey: "targetIncome") : 180.0
+                  j["running"] = manager.isRunning
+                  j["todayOrders"] = manager.orders
+                  j["sessionOrders"] = manager.sessionOrders
+                  j["earned"] = (manager.earned * 100).rounded() / 100
+                  j["booked"] = (manager.booked * 100).rounded() / 100
+                  j["onlineSeconds"] = manager.onlineSeconds
+                  j["pool"] = (plan.pool * 100).rounded() / 100
+                  j["bills"] = plan.bills.map { ["name": $0.name, "amount": $0.amount, "day": $0.day] }
+                  j["wishes"] = plan.wishes.map { ["name": $0.name, "price": $0.price] }
+
+                  var leave: [String: Any] = [:]
+                  leave["status"] = ud.string(forKey: "leave.status") ?? ""
+                  leave["reason"] = ud.string(forKey: "leave.reason") ?? ""
+                  leave["note"] = ud.string(forKey: "leave.note") ?? ""
+                  j["leave"] = leave
+
+                  j["distance"] = Int(track.distance)
+                  j["stops"] = track.stops.map {
+                      ["lat": $0.lat, "lon": $0.lon,
+                       "start": Int($0.start.timeIntervalSince1970),
+                       "end": Int($0.end.timeIntervalSince1970)]
+                  }
+                  // 轨迹点太多，抽稀到最多 300 个，站长端画图够用
+                  let pts = track.points
+                  let step = max(1, pts.count / 300)
+                  var sampled: [[Double]] = []
+                  var i = 0
+                  while i < pts.count {
+                      sampled.append([pts[i].latitude, pts[i].longitude])
+                      i += step
+                  }
+                  if let last = pts.last, sampled.last?.first != last.latitude {
+                      sampled.append([last.latitude, last.longitude])
+                  }
+                  j["points"] = sampled
+                  return j
+              }
+
+              @MainActor func upload(manager: LiveActivityManager, track: TrackStore) {
+                  send(manager: manager, track: track, silent: false)
+              }
+
+              /// silent = 自动上报：不刷 UI 文案，失败也不打扰
+              @MainActor func send(manager: LiveActivityManager, track: TrackStore, silent: Bool, retry: Int = 0) {
+                  guard let url = apiURL else {
+                      if !silent { message = "先填 token 和 owner/repo" }
+                      return
+                  }
+                  if riderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                      if !silent { message = "先在上面填自己的名字（站长按名字认人）" }
+                      return
+                  }
+                  if !token.hasPrefix("github_pat_") && !token.hasPrefix("ghp_") {
+                      if !silent { message = "token 填错了：应该是一长串 github_pat_… 或 ghp_…，名字填在上一栏" }
+                      autoError = "token 格式不对"
+                      return
+                  }
+                  if busy && silent { return }
+                  busy = true
+                  if !silent { message = "上报中…" }
+                  let body = snapshot(manager: manager, track: track)
+                  let name = safeName
+                  Task {
+                      do {
+                          let sha = try await self.currentSha(url: url)
+                          var payload: [String: Any] = [
+                              "message": "live \(name) \(Int(Date().timeIntervalSince1970))",
+                              "content": Data(try JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted])).base64EncodedString()
+                          ]
+                          if let sha = sha { payload["sha"] = sha }
+                          var req = URLRequest(url: url)
+                          req.httpMethod = "PUT"
+                          req.timeoutInterval = 20
+                          for (k, v) in self.headers { req.setValue(v, forHTTPHeaderField: k) }
+                          req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+                          let (_, resp) = try await URLSession.shared.data(for: req)
+                          let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                          self.busy = false
+                          if (200...299).contains(code) {
+                              self.autoError = ""
+                              self.lastAutoAt = Date()
+                              UserDefaults.standard.set(self.lastAutoAt, forKey: "auto.last")
+                              if !silent { self.message = "已上报给站长（\(name)）" }
+                          } else {
+                              self.autoError = "HTTP \(code)"
+                              if !silent { self.message = "上报失败：HTTP \(code)（token 要有 Contents 写权限）" }
+                              self.retryLater(retry, manager: manager, track: track)
+                          }
+                      } catch {
+                          self.busy = false
+                          let why = Self.human(error)
+                          self.autoError = why
+                          if !silent { self.message = "上报失败：" + why }
+                          self.retryLater(retry, manager: manager, track: track)
+                      }
+                  }
+              }
+
+              /// 打开 App 就连上：立刻推一次，之后每 10 秒推一次，断了自动重试。
+              /// 用 DispatchSourceTimer，App 在后台（定位/音频保活时）也照样走。
+              @MainActor func run(manager: LiveActivityManager, track: TrackStore) {
+                  stopAuto()
+                  guard autoOn else { return }
+                  guard !token.isEmpty, !riderName.isEmpty else { return }
+                  send(manager: manager, track: track, silent: true)
+
+                  let t = DispatchSource.makeTimerSource(queue: .main)
+                  t.schedule(deadline: .now() + 10, repeating: 10, leeway: .milliseconds(500))
+                  t.setEventHandler { [weak self] in
+                      Task { @MainActor in
+                          guard let self = self else { return }
+                          self.send(manager: manager, track: track, silent: true)
+                      }
+                  }
+                  t.resume()
+                  ticker = t
+              }
+
+              /// 失败后 4 秒、8 秒各再试一次，别等下一个 10 秒
+              @MainActor private func retryLater(_ retry: Int, manager: LiveActivityManager, track: TrackStore) {
+                  guard retry < 2 else { return }
+                  let delay = retry == 0 ? 4.0 : 8.0
+                  Task { @MainActor in
+                      try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                      self.send(manager: manager, track: track, silent: true, retry: retry + 1)
+                  }
+              }
+
+              @MainActor func stopAuto() {
+                  ticker?.cancel()
+                  ticker = nil
+              }
+
+              /// 主要用来拉站长的审批结果
+              @MainActor func download(manager: LiveActivityManager) {
+                  guard let url = apiURL else { message = "先填 token 和 owner/repo"; return }
+                  busy = true
+                  message = "拉取中…"
+                  Task {
+                      do {
+                          var req = URLRequest(url: url)
+                          req.timeoutInterval = 25
+                          for (k, v) in self.headers { req.setValue(v, forHTTPHeaderField: k) }
+                          let (data, resp) = try await URLSession.shared.data(for: req)
+                          let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                          guard (200...299).contains(code) else {
+                              self.busy = false
+                              self.message = code == 404 ? "云端还没有你的记录，先上报一次" : "拉取失败：HTTP \(code)"
+                              return
+                          }
+                          guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                                let content = obj["content"] as? String,
+                                let raw = Data(base64Encoded: content.replacingOccurrences(of: "\n", with: ""), options: .ignoreUnknownCharacters),
+                                let remote = try JSONSerialization.jsonObject(with: raw) as? [String: Any] else {
+                              self.busy = false
+                              self.message = "云端文件解析失败"
+                              return
+                          }
+                          let ud = UserDefaults.standard
+                          if let leave = remote["leave"] as? [String: Any] {
+                              let st = (leave["status"] as? String) ?? ""
+                              ud.set(st, forKey: "leave.status")
+                              ud.set((leave["note"] as? String) ?? "", forKey: "leave.note")
+                              self.leaveStatus = st
+                              self.leaveNote = (leave["note"] as? String) ?? ""
+                          }
+                          self.busy = false
+                          self.message = "已拉取站长的处理结果"
+                      } catch {
+                          self.busy = false
+                          self.message = "拉取失败：\(error.localizedDescription)"
+                      }
+                  }
+              }
+
+              @MainActor private func currentSha(url: URL) async throws -> String? {
+                  var req = URLRequest(url: url)
+                  req.timeoutInterval = 25
+                  for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                  let (data, resp) = try await URLSession.shared.data(for: req)
+                  let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                  guard code == 200,
+                        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                        let sha = obj["sha"] as? String else { return nil }
+                  return sha
+              }
+
+              /// 扫站长给的绑定码，一次把仓库 / token / 名字写进来
+              @discardableResult
+              func applyCode(_ code: String) -> String {
+                  let text = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                  var repoV = "", tokenV = "", nameV = ""
+                  if let comps = URLComponents(string: text), let items = comps.queryItems {
+                      for it in items {
+                          switch it.name {
+                          case "repo": repoV = it.value ?? ""
+                          case "token": tokenV = it.value ?? ""
+                          case "name": nameV = it.value ?? ""
+                          default: break
+                          }
+                      }
+                  } else if let d = text.data(using: .utf8),
+                            let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                      repoV = (obj["repo"] as? String) ?? ""
+                      tokenV = (obj["token"] as? String) ?? ""
+                      nameV = (obj["name"] as? String) ?? ""
+                  }
+                  guard !repoV.isEmpty || !tokenV.isEmpty else {
+                      message = "这不是有效的绑定码"
+                      return message
+                  }
+                  if !repoV.isEmpty { repo = repoV }
+                  if !tokenV.isEmpty { token = tokenV }
+                  if !nameV.isEmpty {
+                      riderName = nameV
+                  } else if riderName.isEmpty {
+                      riderName = UIDevice.current.name
+                  }
+                  message = "绑定成功：" + safeName + "，点上报就能让站长看到"
+                  return message
+              }
+
+              /// 点一下就是向站长请假，站长在安卓端批
+              @MainActor func requestLeave(_ reason: String, manager: LiveActivityManager, track: TrackStore) {
+                  UserDefaults.standard.set("pending", forKey: "leave.status")
+                  UserDefaults.standard.set(reason, forKey: "leave.reason")
+                  leaveStatus = "pending"
+                  leaveNote = ""
+                  upload(manager: manager, track: track)
+                  message = "请假已发出，等站长批"
+              }
+
+              /// 把系统网络错误翻译成人话
+              static func human(_ e: Error) -> String {
+                  let n = e as NSError
+                  switch n.code {
+                  case NSURLErrorNotConnectedToInternet:
+                      return "这台手机没给 App 联网（设置 → 蜂窝网络 → 滴答到账，打开）"
+                  case NSURLErrorTimedOut:
+                      return "超时，GitHub 这边连不上，换 Wi-Fi 或开代理"
+                  case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+                      return "域名解析不了（网络被拦），换网络再试"
+                  case NSURLErrorNetworkConnectionLost:
+                      return "连接断了，再点一次"
+                  case 401:
+                      return "token 没权限或已失效"
+                  default:
+                      return "网络错误 \(n.code)"
+                  }
+              }
+
+              /// 自检：分别测三个域名通不通
+              @MainActor func checkNetwork() {
+                  busy = true
+                  message = "正在测…"
+                  netReport = "测试中…"
+                  let targets = [
+                      ("api.github.com", "https://api.github.com"),
+                      ("cdn.jsdelivr.net", "https://cdn.jsdelivr.net/gh/vvhjk123/rider@main/config.json"),
+                      ("raw.githubusercontent.com", "https://raw.githubusercontent.com/vvhjk123/rider/main/config.json")
+                  ]
+                  Task {
+                      var lines: [String] = []
+                      for (name, addr) in targets {
+                          guard let u = URL(string: addr) else { continue }
+                          var req = URLRequest(url: u)
+                          req.timeoutInterval = 8
+                          let t0 = Date()
+                          do {
+                              let (_, resp) = try await URLSession.shared.data(for: req)
+                              let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                              let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                              lines.append((code > 0 ? "✓ " : "✗ ") + name + "  \(ms)ms")
+                          } catch {
+                              lines.append("✗ " + name + "  " + Self.human(error))
+                          }
+                      }
+                      self.netReport = lines.joined(separator: "\n")
+                      self.busy = false
+                      self.message = "自检完成"
+                  }
+              }
+
+              /// 超过 45 秒没成功推过 = 断了
+              var online: Bool {
+                  guard let t = lastAutoAt else { return false }
+                  return Date().timeIntervalSince(t) < 45
+              }
+
+              var leaveText: String {
+                  switch leaveStatus {
+                  case "approved": return "站长已批"
+                  case "rejected": return "站长没批" + (leaveNote.isEmpty ? "" : "：\(leaveNote)")
+                  case "pending": return "等站长批"
+                  default: return "没申请过请假"
+                  }
+              }
+          }
+          SWIFT_O
+          mkdir -p $(dirname App/ScanView.swift)
+          cat > App/ScanView.swift <<'SWIFT_Q'
+          //
+          //  ScanView.swift
+          //  扫站长的绑定码：一扫就把仓库、token、名字填好，不用手打。
+          //
+
+          import SwiftUI
+          import AVFoundation
+          import UIKit
+
+          struct ScannerView: UIViewControllerRepresentable {
+
+              var onResult: (String) -> Void
+              var onClose: () -> Void
+
+              func makeUIViewController(context: Context) -> ScannerVC {
+                  let vc = ScannerVC()
+                  vc.onResult = onResult
+                  vc.onClose = onClose
+                  return vc
+              }
+
+              func updateUIViewController(_ uiViewController: ScannerVC, context: Context) {}
+          }
+
+          final class ScannerVC: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+
+              var onResult: ((String) -> Void)?
+              var onClose: (() -> Void)?
+
+              private let session = AVCaptureSession()
+              private var preview: AVCaptureVideoPreviewLayer?
+              private var done = false
+
+              override func viewDidLoad() {
+                  super.viewDidLoad()
+                  view.backgroundColor = .black
+                  setupCamera()
+                  addOverlay()
+              }
+
+              private func setupCamera() {
+                  guard let device = AVCaptureDevice.default(for: .video),
+                        let input = try? AVCaptureDeviceInput(device: device),
+                        session.canAddInput(input) else { return }
+                  session.addInput(input)
+
+                  let output = AVCaptureMetadataOutput()
+                  guard session.canAddOutput(output) else { return }
+                  session.addOutput(output)
+                  output.setMetadataObjectsDelegate(self, queue: DispatchQueue.main)
+                  output.metadataObjectTypes = [.qr]
+
+                  let layer = AVCaptureVideoPreviewLayer(session: session)
+                  layer.frame = view.bounds
+                  layer.videoGravity = .resizeAspectFill
+                  view.layer.addSublayer(layer)
+                  preview = layer
+
+                  DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                      self?.session.startRunning()
+                  }
+              }
+
+              private func addOverlay() {
+                  let label = UILabel()
+                  label.text = "对准站长的绑定码"
+                  label.textColor = .white
+                  label.font = .systemFont(ofSize: 15, weight: .medium)
+                  label.translatesAutoresizingMaskIntoConstraints = false
+                  view.addSubview(label)
+                  NSLayoutConstraint.activate([
+                      label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                      label.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -90)
+                  ])
+
+                  let close = UIButton(type: .system)
+                  close.setTitle("关闭", for: .normal)
+                  close.setTitleColor(.white, for: .normal)
+                  close.translatesAutoresizingMaskIntoConstraints = false
+                  close.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
+                  view.addSubview(close)
+                  NSLayoutConstraint.activate([
+                      close.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+                      close.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -18)
+                  ])
+              }
+
+              @objc private func closeTapped() {
+                  session.stopRunning()
+                  onClose?()
+              }
+
+              func metadataOutput(_ output: AVCaptureMetadataOutput,
+                                  didOutput metadataObjects: [AVMetadataObject],
+                                  from connection: AVCaptureConnection) {
+                  guard !done,
+                        let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+                        let code = obj.stringValue else { return }
+                  done = true
+                  session.stopRunning()
+                  onResult?(code)
+              }
+          }
+          SWIFT_Q
+          mkdir -p $(dirname App/ContentView.swift)
+          cat > App/ContentView.swift <<'SWIFT_E'
+          //
+          //  ContentView.swift
+          //  控制面板：设定单价 → 上班 → 接到单就在灵动岛/这里点一下，金额实时累计
+          //
+
+          import SwiftUI
+          import UIKit
+
+          struct ContentView: View {
+
+              @StateObject private var manager = LiveActivityManager.shared
+
+              @AppStorage("basePrice")     private var basePrice: Double = 2.5
+              @AppStorage("ordersPerHour")  private var ordersPerHour: Double = 6
+              @AppStorage("targetIncome")   private var targetIncome: Double = 180
+              @AppStorage("deepKeepAlive")  private var deepKeepAlive: Bool = true
+              @Environment(\.scenePhase) private var scenePhase
+              @StateObject private var loc = LocationKeeper.shared
+              @StateObject private var track = TrackStore.shared
+              @StateObject private var plan = PlanStore.shared
+              @StateObject private var cfg = ConfigCenter.shared
+              @StateObject private var sync = SyncRemote.shared
+              @State private var scanning = false
+
+              private var isWorking: Bool { manager.isRunning }
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section {
+                              HStack {
+                                  Text("v9.1 · 打开即连").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
+                                  Spacer(minLength: 0)
+                              }
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text(isWorking ? "预计收入" : "还没上班")
+                                      .font(.footnote)
+                                      .foregroundStyle(.secondary)
+                                  Text("¥" + String(format: "%.2f", manager.earned))
+                                      .font(.system(size: 44, weight: .heavy, design: .rounded))
+                                      .monospacedDigit()
+                                      .foregroundStyle(isWorking ? .orange : .secondary)
+                                  Text("已入账 ¥" + String(format: "%.2f", manager.booked)
+                                       + " · 本次 \(manager.sessionOrders) 单 · 今日 \(manager.orders) 单")
+                                      .font(.footnote)
+                                      .foregroundStyle(.secondary)
+                              }
+                              .padding(.vertical, 6)
+                          }
+
+                          Section {
+                              NavigationLink {
+                                  PlanView()
+                              } label: {
+                                  HStack(spacing: 12) {
+                                      Image(systemName: "chart.pie.fill")
+                                          .font(.title3)
+                                          .foregroundStyle(.orange)
+                                      VStack(alignment: .leading, spacing: 2) {
+                                          Text("开销计划")
+                                              .font(.headline)
+                                          Text("每月固定 ¥" + String(format: "%.0f", plan.monthlyBills)
+                                               + " · 可支配池 ¥" + String(format: "%.1f", plan.pool))
+                                              .font(.caption)
+                                              .foregroundStyle(.secondary)
+                                      }
+                                      Spacer(minLength: 0)
+                                      Text("去看看")
+                                          .font(.caption)
+                                          .foregroundStyle(.orange)
+                                      Image(systemName: "chevron.right")
+                                          .font(.caption)
+                                          .foregroundStyle(.tertiary)
+                                  }
+                              }
+                          } footer: {
+                              Text(isWorking
+                                   ? "今天的钱怎么分、心愿还差几天，点进去看。"
+                                   : "先把每月开销和想买的东西写进去，跑起来它就自动帮你排。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              Button {
+                                  manager.recordOrder()
+                              } label: {
+                                  HStack {
+                                      Image(systemName: "plus.circle.fill")
+                                      Text("接到一单")
+                                          .font(.headline)
+                                      Spacer()
+                                      Text("+¥" + String(format: "%.2f", manager.unitPrice()))
+                                          .font(.headline)
+                                          .monospacedDigit()
+                                  }
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 10)
+                                  .foregroundStyle(.white)
+                              }
+                              .listRowBackground(isWorking ? Color.orange : Color.gray.opacity(0.35))
+                              .disabled(!isWorking)
+
+                              Button(role: .destructive) {
+                                  manager.undoOrder()
+                              } label: {
+                                  Text("点错了 · 撤销一单")
+                                      .frame(maxWidth: .infinity)
+                              }
+                              .disabled(!isWorking || manager.orders == 0)
+                          } header: {
+                              Text("记单")
+                          } footer: {
+                              Text(isWorking
+                                   ? "点一次入账 \(String(format: "%.2f", manager.unitPrice())) 元，进「已入账」；上面的预计收入按效率自己在涨，两个数分开算。锁屏和灵动岛也能直接点，不用解锁。"
+                                   : "先点下面的上班，灵动岛出现后就能记单了。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              NavigationLink {
+                                  RoutePage()
+                              } label: {
+                                  ZStack(alignment: .bottomTrailing) {
+                                      RouteMapView(points: track.points, stops: track.stops, interactive: false)
+                                          .frame(height: 170)
+                                          .clipShape(RoundedRectangle(cornerRadius: 12))
+                                      Text("看完整轨迹 ›")
+                                          .font(.caption2.weight(.bold))
+                                          .foregroundStyle(.white)
+                                          .padding(.horizontal, 9)
+                                          .padding(.vertical, 5)
+                                          .background(.black.opacity(0.55), in: Capsule())
+                                          .padding(8)
+                                  }
+                              }
+                              .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+
+                              NavigationLink {
+                                  RoutePage()
+                              } label: {
+                                  HStack {
+                                      Text("今日里程")
+                                      Spacer()
+                                      Text(track.kmText + " 公里")
+                                          .monospacedDigit()
+                                          .foregroundStyle(.orange)
+                                  }
+                              }
+                              NavigationLink {
+                                  RoutePage()
+                              } label: {
+                                  HStack {
+                                      Text("停留")
+                                      Spacer()
+                                      Text(track.stops.isEmpty ? "还没停过" : track.stopCountText)
+                                          .monospacedDigit()
+                                          .foregroundStyle(track.stops.isEmpty ? Color.secondary : Color.blue)
+                                  }
+                              }
+                              Button(role: .destructive) {
+                                  track.clear()
+                              } label: {
+                                  Text("清空今天的轨迹")
+                              }
+                              .disabled(track.points.isEmpty)
+                          } header: {
+                              Text("跑单轨迹")
+                          } footer: {
+                              Text("点上班后会自动记，锁屏、装兜里也在记。只存在这台手机上，不上传；每天零点自动清空重记。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              Toggle(isOn: $deepKeepAlive) {
+                                  VStack(alignment: .leading, spacing: 2) {
+                                      Text("深度保活（定位常驻）")
+                                      Text(loc.statusText)
+                                          .font(.caption)
+                                          .foregroundStyle(.secondary)
+                                  }
+                              }
+                              .onChange(of: deepKeepAlive) { on in
+                                  if on { loc.start() } else { loc.stop() }
+                              }
+
+                              if loc.needAlwaysHint {
+                                  Button {
+                                      openAppSettings()
+                                  } label: {
+                                      HStack {
+                                          Image(systemName: "exclamationmark.triangle.fill")
+                                          Text("定位还没设成「始终」→ 去设置")
+                                              .font(.subheadline.weight(.semibold))
+                                          Spacer()
+                                          Image(systemName: "chevron.right")
+                                              .font(.caption)
+                                      }
+                                      .foregroundStyle(.red)
+                                  }
+                              }
+                          } header: {
+                              Text("后台")
+                          } footer: {
+                              Text("灵动岛的钱只有 App 在后台活着时才会涨。这里两条命：定位常驻 + 静音音频。定位必须在设置里选「始终」，只选“使用 App 时允许”一锁屏就停。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              Button {
+                                  cfg.sync()
+                              } label: {
+                                  HStack {
+                                      if cfg.syncing {
+                                          ProgressView().padding(.trailing, 2)
+                                      }
+                                      Text(cfg.syncing ? "正在同步…" : "同步云端配置")
+                                      Spacer()
+                                      Text(cfg.remoteVersion.isEmpty ? "未取到版本" : "云端 v" + cfg.remoteVersion)
+                                          .font(.caption)
+                                          .foregroundStyle(.secondary)
+                                  }
+                              }
+                              if !cfg.note.isEmpty {
+                                  Text(cfg.note)
+                                      .font(.footnote)
+                                      .foregroundStyle(.secondary)
+                              }
+                              HStack {
+                                  Text("状态")
+                                  Spacer()
+                                  Text(cfg.lastError ?? cfg.syncText)
+                                      .font(.caption)
+                                      .foregroundStyle(cfg.lastError == nil ? Color.secondary : Color.red)
+                              }
+                          } header: {
+                              Text("云端配置")
+                          } footer: {
+                              Text("起步价、每小时单量、目标收入、各时段倍率都存在 GitHub 上的一份 json 里。改数字不用重装 App，点一下同步就生效。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              Button {
+                                  scanning = true
+                              } label: {
+                                  HStack {
+                                      Text("扫站长的绑定码（不用手打）")
+                                      Spacer()
+                                      Image(systemName: "qrcode.viewfinder")
+                                  }
+                              }
+                              TextField("我的名字（站长按这个认人）", text: $sync.riderName)
+                              TextField("GitHub token（github_pat_…）", text: $sync.token)
+                                  .textInputAutocapitalization(.never)
+                                  .autocorrectionDisabled()
+                              TextField("仓库 owner/repo", text: $sync.repo)
+                                  .textInputAutocapitalization(.never)
+                                  .autocorrectionDisabled()
+                              Toggle("实时上报（每 10 秒自动推一次）", isOn: $sync.autoOn)
+                              Button {
+                                  sync.upload(manager: manager, track: track)
+                              } label: {
+                                  HStack {
+                                      Text("立刻上报一次")
+                                      Spacer()
+                                      if sync.busy { ProgressView() }
+                                  }
+                              }
+                              TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                  HStack {
+                                      Text("实时状态")
+                                      Spacer()
+                                      Text(sync.autoOn
+                                           ? (sync.online ? "● 在线 · " + pushGap(sync.lastAutoAt) + "前推过"
+                                              : "○ 断了" + (sync.autoError.isEmpty ? "，等重连" : "：" + sync.autoError))
+                                           : "已关")
+                                          .font(.caption)
+                                          .foregroundStyle(sync.online ? Color.green : Color.red)
+                                  }
+                              }
+                              if !sync.autoError.isEmpty {
+                                  Text("上次没推上去：" + sync.autoError)
+                                      .font(.caption)
+                                      .foregroundStyle(.red)
+                              }
+                              Button {
+                                  sync.download(manager: manager)
+                              } label: {
+                                  Text("拉取站长的处理结果")
+                              }
+                              Button {
+                                  sync.checkNetwork()
+                              } label: {
+                                  Text("测一下网络通不通")
+                              }
+                              if !sync.netReport.isEmpty {
+                                  Text(sync.netReport)
+                                      .font(.caption2)
+                                      .foregroundStyle(.secondary)
+                              }
+                              Button {
+                                  sync.requestLeave("明天有事，想请一天", manager: manager, track: track)
+                              } label: {
+                                  Text("向站长请假（明天）")
+                              }
+                              HStack {
+                                  Text("请假")
+                                  Spacer()
+                                  Text(sync.leaveText)
+                                      .font(.caption)
+                                      .foregroundStyle(sync.leaveStatus == "approved" ? Color.green
+                                                       : (sync.leaveStatus == "rejected" ? Color.red : Color.secondary))
+                              }
+                              HStack {
+                                  Text("状态")
+                                  Spacer()
+                                  Text(sync.message)
+                                      .font(.caption)
+                                      .foregroundStyle(.secondary)
+                              }
+                          } header: {
+                              Text("上报给站长")
+                          } footer: {
+                              Text("点上报，今天跑了多少单、挣了多少、走的路线、在哪停了几分钟都会传到 riders/名字.json；站长在安卓「滴答站长」里就能看到。请假由站长那边批，点「拉取」看结果。")
+                                  .font(.footnote)
+                          }
+
+                          Section("计价") {
+                              numberRow("起步价（元/单）", value: $basePrice, placeholder: "2.5")
+                              numberRow("目标收入（元/天）", value: $targetIncome, placeholder: "180")
+                          }
+
+                          Section {
+                              Button {
+                                  if isWorking {
+                                      Task { await manager.stop() }
+                                  } else {
+                                      Task {
+                                          await manager.start(basePrice: basePrice,
+                                                              ordersPerHour: ordersPerHour,
+                                                              targetIncome: targetIncome,
+                                                              orders: manager.orders)
+                                      }
+                                  }
+                              } label: {
+                                  Text(isWorking ? "下班 · 收起灵动岛" : "上班 · 开灵动岛")
+                                      .frame(maxWidth: .infinity)
+                                      .font(.headline)
+                              }
+                              .buttonStyle(.borderedProminent)
+                              .tint(isWorking ? .gray : .orange)
+                          } footer: {
+                              Text(isWorking
+                                   ? "时间在走、金额就在涨；记单只是把数字校正得更准。单次最长 8 小时，跑满要重新点一次上班。"
+                                   : "上班后灵动岛显示当前应收入，接到单点岛上的按钮就能入账。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              HStack {
+                                  Text("实时活动")
+                                  Spacer()
+                                  Text(manager.isRunning ? "运行中 · \(manager.activityCount) 个" : "未开启")
+                                      .foregroundStyle(manager.isRunning ? .orange : .secondary)
+                              }
+                              HStack {
+                                  Text("最后动作")
+                                  Spacer()
+                                  Text(manager.lastEvent)
+                                      .foregroundStyle(.secondary)
+                              }
+                              HStack {
+                                  Text("最后刷新")
+                                  Spacer()
+                                  TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                      Text(pushAgoText)
+                                          .monospacedDigit()
+                                          .foregroundStyle(pushAgoColor)
+                                  }
+                              }
+                              if let err = manager.lastError {
+                                  Text(err)
+                                      .font(.footnote)
+                                      .foregroundStyle(.red)
+                              }
+                          } header: {
+                              Text("状态")
+                          } footer: {
+                              Text("岛没出来时，这行会写清原因，照着改就行。")
+                                  .font(.footnote)
+                          }
+
+                          Section("单价倍率") {
+                              Text("倍率只作用于「预计收入」（按效率推算的那个数），不影响每单单价。")
+                              Text("早高峰 7–9 点 ×1.35　午高峰 11–13:30 ×1.40")
+                              Text("晚高峰 17–20 点 ×1.45　夜高峰 20–22 点 ×1.20")
+                              Text("其余时段 ×1.00；每单单价固定 = 起步价")
+                          }
+                          .font(.footnote)
+                          .foregroundStyle(.secondary)
+                      }
+                      .navigationTitle("滴答到账")
+                      .sheet(isPresented: $scanning) {
+                          ScannerView(onResult: { code in
+                              sync.applyCode(code)
+                              scanning = false
+                          }, onClose: { scanning = false })
+                      }
+                      .onAppear {
+                          sync.run(manager: manager, track: track)
+                          if sync.autoOn && !loc.isRunning { loc.start() }
+                          cfg.sync()
+                          manager.refreshNow()
+                          if deepKeepAlive && !loc.isRunning { loc.start() }
+                      }
+                      .onChange(of: scenePhase) { phase in
+                          if phase == .active {
+                              manager.refreshNow()
+                              sync.run(manager: manager, track: track)
+                              if sync.autoOn && !loc.isRunning { loc.start() }
+                          }
+                      }
+                      .onChange(of: sync.autoOn) { _ in
+                          sync.run(manager: manager, track: track)
+                          if sync.autoOn && !loc.isRunning { loc.start() }
+                      }
+                  }
+              }
+
+              private func pushGap(_ d: Date?) -> String {
+                  guard let d = d else { return "—" }
+                  let s = Int(Date().timeIntervalSince(d))
+                  if s < 60 { return "\(s) 秒" }
+                  if s < 3600 { return "\(s / 60) 分钟" }
+                  return "\(s / 3600) 小时"
+              }
+
+              private var pushAgoText: String {
+                  guard let t = manager.lastPushAt else { return "还没刷新过" }
+                  let s = Int(Date().timeIntervalSince(t))
+                  if s < 60 { return "\(s) 秒前" }
+                  if s < 3600 { return "\(s / 60) 分钟前" }
+                  return "\(s / 3600) 小时前"
+              }
+
+              private var pushAgoColor: Color {
+                  guard let t = manager.lastPushAt else { return .red }
+                  return Date().timeIntervalSince(t) > 45 ? .red : .secondary
+              }
+
+              private func openAppSettings() {
+                  if let url = URL(string: UIApplication.openSettingsURLString) {
+                      UIApplication.shared.open(url)
+                  }
+              }
+
+              private func numberRow(_ title: String, value: Binding<Double>, placeholder: String) -> some View {
+                  HStack {
+                      Text(title)
+                      Spacer()
+                      TextField(placeholder, value: value, format: .number)
+                          .multilineTextAlignment(.trailing)
+                          .keyboardType(.decimalPad)
+                  }
+              }
+          }
+
+          #Preview {
+              ContentView()
+          }
+          SWIFT_E
+          mkdir -p $(dirname App/RiderIslandApp.swift)
+          cat > App/RiderIslandApp.swift <<'SWIFT_F'
+          //
+          //  RiderIslandApp.swift
+          //  这是主 App 的入口文件，Widget 目录里是灵动岛的界面
+          //
+
+          import SwiftUI
+
+          @main
+          struct RiderIslandApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                  }
+              }
+          }
+          SWIFT_F
+          mkdir -p $(dirname Widget/RiderLiveActivity.swift)
+          cat > Widget/RiderLiveActivity.swift <<'SWIFT_G'
+          //
+          //  RiderLiveActivity.swift
+          //  灵动岛 + 锁屏实时活动界面
+          //  v7：岛里直接带「＋1 单」按钮，接单时不用解锁、不用开 App
+          //
+
+          import WidgetKit
+          import SwiftUI
+          import ActivityKit
+
+          @main
+          struct RiderWidgetBundle: WidgetBundle {
+              var body: some Widget {
+                  RiderLiveActivityWidget()
+              }
+          }
+
+          struct RiderLiveActivityWidget: Widget {
+              var body: some WidgetConfiguration {
+                  ActivityConfiguration(for: RiderAttributes.self) { context in
+                      RiderLockScreenView(context: context)
+                          .activityBackgroundTint(Color(red: 0.07, green: 0.07, blue: 0.09))
+                          .activitySystemActionForegroundColor(.white)
+
+                  } dynamicIsland: { context in
+                      DynamicIsland {
+                          DynamicIslandExpandedRegion(.leading) {
+                              VStack(alignment: .leading, spacing: 0) {
+                                  Text("预计收入")
+                                      .font(.system(size: 10, weight: .semibold))
+                                      .foregroundStyle(.white.opacity(0.5))
+                                  Text("¥" + money2(context.state.earned))
+                                      .font(.system(size: 24, weight: .heavy, design: .rounded))
+                                      .monospacedDigit()
+                                      .foregroundStyle(.orange)
+                                      .minimumScaleFactor(0.7)
+                                      .lineLimit(1)
+                                  Text("已入账 ¥" + money2(context.state.booked))
+                                      .font(.system(size: 9.5, weight: .semibold))
+                                      .monospacedDigit()
+                                      .foregroundStyle(.white.opacity(0.5))
+                                      .lineLimit(1)
+                              }
+                              .padding(.leading, 2)
+                          }
+
+                          DynamicIslandExpandedRegion(.trailing) {
+                              VStack(alignment: .trailing, spacing: 1) {
+                                  Text(context.attributes.startDate, style: .timer)
+                                      .font(.system(size: 20, weight: .bold, design: .rounded))
+                                      .monospacedDigit()
+                                      .foregroundStyle(.white)
+                                  Text("\(context.state.orders) 单 · \(context.state.phase)")
+                                      .font(.system(size: 10, weight: .medium))
+                                      .foregroundStyle(.white.opacity(0.55))
+                                      .lineLimit(1)
+                              }
+                              .padding(.trailing, 2)
+                          }
+
+                          DynamicIslandExpandedRegion(.bottom) {
+                              VStack(spacing: 6) {
+                                  ProgressView(value: progress(context.state))
+                                      .progressViewStyle(.linear)
+                                      .tint(.orange)
+
+                                  HStack(spacing: 8) {
+                                      Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.earned, 0)))
+                                          .foregroundStyle(.orange.opacity(0.95))
+                                          .monospacedDigit()
+                                      Spacer(minLength: 0)
+                                      if #available(iOS 17.0, *) {
+                                          Button(intent: AddOrderIntent()) {
+                                              Text("＋1 单")
+                                                  .font(.system(size: 12, weight: .heavy))
+                                                  .foregroundStyle(.black)
+                                                  .padding(.horizontal, 12)
+                                                  .padding(.vertical, 5)
+                                                  .background(.orange, in: Capsule())
+                                          }
+                                          .buttonStyle(.plain)
+                                      }
+                                  }
+                                  .font(.system(size: 10, weight: .semibold))
+                                  .padding(.horizontal, 2)
+                              }
+                              .padding(.horizontal, 2)
+                          }
+
+                      } compactLeading: {
+                          Text("¥" + money2(context.state.earned))
+                              .font(.system(size: 13, weight: .heavy, design: .rounded))
+                              .monospacedDigit()
+                              .foregroundStyle(.orange)
+                              .lineLimit(1)
+
+                      } compactTrailing: {
+                          Text(context.attributes.startDate, style: .timer)
+                              .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                              .monospacedDigit()
+                              .foregroundStyle(.white)
+                              .frame(maxWidth: 46)
+
+                      } minimal: {
+                          Text("¥" + money0(context.state.earned))
+                              .font(.system(size: 10, weight: .bold, design: .rounded))
+                              .monospacedDigit()
+                              .foregroundStyle(.orange)
+                      }
+                      .keylineTint(.orange)
+                  }
+              }
+
+              private func progress(_ state: RiderAttributes.ContentState) -> Double {
+                  min(max(state.earned / max(state.targetIncome, 1), 0), 1)
+              }
+          }
+
+          /// 锁屏卡片
+          struct RiderLockScreenView: View {
+              let context: ActivityViewContext<RiderAttributes>
+
+              var body: some View {
+                  VStack(spacing: 10) {
+                      HStack(alignment: .lastTextBaseline) {
+                          VStack(alignment: .leading, spacing: 1) {
+                              Text("预计收入")
+                                  .font(.system(size: 10, weight: .semibold))
+                                  .foregroundStyle(.white.opacity(0.5))
+                              Text("¥" + money2(context.state.earned))
+                                  .font(.system(size: 32, weight: .heavy, design: .rounded))
+                                  .monospacedDigit()
+                                  .foregroundStyle(.orange)
+                              Text("已入账 ¥" + money2(context.state.booked))
+                                  .font(.system(size: 10.5, weight: .semibold))
+                                  .monospacedDigit()
+                                  .foregroundStyle(.white.opacity(0.55))
+                          }
+
+                          Spacer(minLength: 0)
+
+                          VStack(alignment: .trailing, spacing: 3) {
+                              Text("\(context.state.orders) 单")
+                                  .font(.system(size: 17, weight: .bold, design: .rounded))
+                                  .monospacedDigit()
+                                  .foregroundStyle(.white)
+                              Text("\(context.state.phase) · \(durationText)")
+                                  .font(.system(size: 10.5, weight: .medium))
+                                  .foregroundStyle(.white.opacity(0.55))
+                          }
+                      }
+
+                      ProgressView(value: min(max(context.state.earned / max(context.state.targetIncome, 1), 0), 1))
+                          .progressViewStyle(.linear)
+                          .tint(.orange)
+
+                      HStack(spacing: 10) {
+                          Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.earned, 0)))
+                              .foregroundStyle(.orange.opacity(0.95))
+                              .monospacedDigit()
+                          Spacer(minLength: 0)
+                          if #available(iOS 17.0, *) {
+                              Button(intent: AddOrderIntent()) {
+                                  Text("＋1 单")
+                                      .font(.system(size: 13, weight: .heavy))
+                                      .foregroundStyle(.black)
+                                      .padding(.horizontal, 14)
+                                      .padding(.vertical, 6)
+                                      .background(.orange, in: Capsule())
+                              }
+                              .buttonStyle(.plain)
+                          }
+                      }
+                      .font(.system(size: 10.5, weight: .semibold))
+                  }
+                  .padding(14)
+              }
+
+              private var durationText: String {
+                  let s = Int(Date().timeIntervalSince(context.attributes.startDate))
+                  let h = s / 3600, m = (s % 3600) / 60
+                  return h > 0 ? "\(h)小时\(m)分" : "\(m) 分钟"
+              }
+          }
+
+          private func money2(_ v: Double) -> String { String(format: "%.2f", v) }
+          private func money0(_ v: Double) -> String { String(format: "%.0f", v) }
+          private func money1(_ v: Double) -> String { String(format: "%.1f", v) }
+          SWIFT_G
+          mkdir -p $(dirname project.yml)
+          cat > project.yml <<'YAML_P'
+          name: RiderIsland
+          options:
+            bundleIdPrefix: com.example.rider
+            deploymentTarget:
+              iOS: "16.2"
+            createIntermediateGroups: true
+            groupSortPosition: top
+
+          settings:
+            base:
+              SWIFT_VERSION: "5.9"
+              CODE_SIGN_STYLE: Automatic
+              MARKETING_VERSION: "1.0"
+              CURRENT_PROJECT_VERSION: "1"
+
+          targets:
+            RiderIsland:
+              type: application
+              platform: iOS
+              sources:
+                - path: App
+              info:
+                path: App/Info.plist
+                properties:
+                  CFBundleDisplayName: 滴答到账
+                  UILaunchScreen: {}
+                  UISupportedInterfaceOrientations:
+                    - UIInterfaceOrientationPortrait
+                  NSSupportsLiveActivities: true
+                  NSSupportsLiveActivitiesFrequentUpdates: true
+                  UIBackgroundModes:
+                    - audio
+                    - location
+                  NSLocationWhenInUseUsageDescription: 用来在后台记录今天的跑单轨迹、让计时继续走。只存在这台手机上，不上传。
+                  NSLocationAlwaysAndWhenInUseUsageDescription: 用来在后台记录今天的跑单轨迹、让计时继续走。只存在这台手机上，不上传。
+                  NSCameraUsageDescription: 只用来扫站长给的绑定码，不拍照、不录像。
+                  CFBundleURLTypes:
+                    - CFBundleURLName: dida
+                      CFBundleURLSchemes:
+                        - dida
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.example.rider.island
+                  INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+                  ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+              dependencies:
+                - target: RiderIslandWidget
+              scheme:
+                testTargets: []
+
+            RiderIslandWidget:
+              type: app-extension
+              platform: iOS
+              sources:
+                - path: Widget
+                - path: App/RiderAttributes.swift
+                - path: App/AppIntents.swift
+              info:
+                path: Widget/Info.plist
+                properties:
+                  CFBundleDisplayName: 滴答到账
+                  NSSupportsLiveActivities: true
+                  NSExtension:
+                    NSExtensionPointIdentifier: com.apple.widgetkit-extension
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.example.rider.island.widget
+                  SKIP_INSTALL: YES
+                  SWIFT_ACTIVE_COMPILATION_CONDITIONS: WIDGET
+          YAML_P
+          mkdir -p $(dirname App/Assets.xcassets/Contents.json)
+          cat > App/Assets.xcassets/Contents.json <<'JSON_A'
+          {
+            "info" : { "author" : "xcode", "version" : 1 }
+          }
+          JSON_A
+          mkdir -p $(dirname App/Assets.xcassets/AppIcon.appiconset/Contents.json)
+          cat > App/Assets.xcassets/AppIcon.appiconset/Contents.json <<'JSON_B'
+          {
+            "images" : [
+              { "filename" : "AppIcon.png", "idiom" : "universal", "platform" : "ios", "size" : "1024x1024" }
+            ],
+            "info" : { "author" : "xcode", "version" : 1 }
+          }
+          JSON_B
+      - name: place app icon
+        run: |
+          cp AppIcon_1024.png App/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          ls -l App/Assets.xcassets/AppIcon.appiconset/
+
+      - name: install xcodegen
+        run: brew install xcodegen
+
+      - name: generate project
+        run: xcodegen generate
+
+      - name: build unsigned
+        run: |
+          xcodebuild -project RiderIsland.xcodeproj -scheme RiderIsland -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO -quiet
+
+      - name: package ipa
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/RiderIsland.app Payload/
+          zip -qry RiderIsland-unsigned.ipa Payload
+
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: RiderIsland
+          path: RiderIsland-unsigned.ipa
