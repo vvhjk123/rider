@@ -1692,7 +1692,7 @@ jobs:
               @MainActor func startAuto(manager: LiveActivityManager, track: TrackStore) {
                   stopAuto()
                   guard autoOn, !token.isEmpty, !riderName.isEmpty else { return }
-                  let timer = Timer(timeInterval: 30, repeats: true) { _ in
+                  let timer = Timer(timeInterval: 10, repeats: true) { _ in
                       Task { @MainActor in
                           self.send(manager: manager, track: track, silent: true)
                       }
@@ -2182,7 +2182,7 @@ jobs:
                               TextField("仓库 owner/repo", text: $sync.repo)
                                   .textInputAutocapitalization(.never)
                                   .autocorrectionDisabled()
-                              Toggle("实时上报（每 30 秒自动推一次）", isOn: $sync.autoOn)
+                              Toggle("实时上报（每 10 秒自动推一次）", isOn: $sync.autoOn)
                               Button {
                                   sync.upload(manager: manager, track: track)
                               } label: {
