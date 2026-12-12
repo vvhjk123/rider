@@ -1513,41 +1513,6 @@ jobs:
                           }
 
                           Section {
-                              Toggle(isOn: $deepKeepAlive) {
-                                  VStack(alignment: .leading, spacing: 2) {
-                                      Text("深度保活（定位常驻）")
-                                      Text(loc.statusText)
-                                          .font(.caption)
-                                          .foregroundStyle(.secondary)
-                                  }
-                              }
-                              .onChange(of: deepKeepAlive) { on in
-                                  if on { loc.start() } else { loc.stop() }
-                              }
-
-                              if loc.needAlwaysHint {
-                                  Button {
-                                      openAppSettings()
-                                  } label: {
-                                      HStack {
-                                          Image(systemName: "exclamationmark.triangle.fill")
-                                          Text("定位还没设成「始终」→ 去设置")
-                                              .font(.subheadline.weight(.semibold))
-                                          Spacer()
-                                          Image(systemName: "chevron.right")
-                                              .font(.caption)
-                                      }
-                                      .foregroundStyle(.red)
-                                  }
-                              }
-                          } header: {
-                              Text("后台")
-                          } footer: {
-                              Text("灵动岛的钱只有 App 在后台活着时才会涨。这里两条命：定位常驻 + 静音音频。定位必须在设置里选「始终」，只选“使用 App 时允许”一锁屏就停。")
-                                  .font(.footnote)
-                          }
-
-                          Section {
                               RouteMapView(points: track.points, stops: track.stops, interactive: false)
                                   .frame(height: 170)
                                   .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -1582,6 +1547,41 @@ jobs:
                               Text("跑单轨迹")
                           } footer: {
                               Text("点上班后会自动记，锁屏、装兜里也在记。只存在这台手机上，不上传；每天零点自动清空重记。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              Toggle(isOn: $deepKeepAlive) {
+                                  VStack(alignment: .leading, spacing: 2) {
+                                      Text("深度保活（定位常驻）")
+                                      Text(loc.statusText)
+                                          .font(.caption)
+                                          .foregroundStyle(.secondary)
+                                  }
+                              }
+                              .onChange(of: deepKeepAlive) { on in
+                                  if on { loc.start() } else { loc.stop() }
+                              }
+
+                              if loc.needAlwaysHint {
+                                  Button {
+                                      openAppSettings()
+                                  } label: {
+                                      HStack {
+                                          Image(systemName: "exclamationmark.triangle.fill")
+                                          Text("定位还没设成「始终」→ 去设置")
+                                              .font(.subheadline.weight(.semibold))
+                                          Spacer()
+                                          Image(systemName: "chevron.right")
+                                              .font(.caption)
+                                      }
+                                      .foregroundStyle(.red)
+                                  }
+                              }
+                          } header: {
+                              Text("后台")
+                          } footer: {
+                              Text("灵动岛的钱只有 App 在后台活着时才会涨。这里两条命：定位常驻 + 静音音频。定位必须在设置里选「始终」，只选“使用 App 时允许”一锁屏就停。")
                                   .font(.footnote)
                           }
 
