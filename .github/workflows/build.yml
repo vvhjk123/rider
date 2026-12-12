@@ -1455,8 +1455,12 @@ jobs:
 
               static let shared = ConfigCenter()
 
-              /// 仓库是公开的，raw 链接不需要登录
-              static let url = "https://raw.githubusercontent.com/vvhjk123/rider/main/config.json"
+              /// 仓库是公开的。raw 在国内经常连不上，先用 jsDelivr 这个国内能通的镜像，再退回去
+              static let urls = [
+                  "https://cdn.jsdelivr.net/gh/vvhjk123/rider@main/config.json",
+                  "https://raw.githubusercontent.com/vvhjk123/rider/main/config.json"
+              ]
+              static let url = urls[0]
 
               @Published private(set) var note: String = ""
               @Published private(set) var remoteVersion: String = ""
@@ -1473,24 +1477,33 @@ jobs:
               }
 
               func sync() {
-                  guard let u = URL(string: Self.url) else { return }
                   syncing = true
                   lastError = nil
+                  trySource(0)
+              }
+
+              private func trySource(_ index: Int) {
+                  guard index < Self.urls.count else {
+                      syncing = false
+                      lastError = "两个源都不通：换 Wi-Fi 或开代理再试"
+                      return
+                  }
+                  guard let u = URL(string: Self.urls[index]) else { trySource(index + 1); return }
                   var req = URLRequest(url: u)
                   req.cachePolicy = .reloadIgnoringLocalCacheData
-                  req.timeoutInterval = 12
+                  req.timeoutInterval = 10
                   URLSession.shared.dataTask(with: req) { data, _, err in
                       DispatchQueue.main.async {
-                          self.syncing = false
-                          if let err = err {
-                              self.lastError = "连不上：\(err.localizedDescription)"
+                          if err != nil || data == nil {
+                              self.trySource(index + 1)
                               return
                           }
                           guard let data = data,
                                 let cfg = try? JSONDecoder().decode(RemoteConfig.self, from: data) else {
-                              self.lastError = "配置格式不对"
+                              self.trySource(index + 1)
                               return
                           }
+                          self.syncing = false
                           self.apply(cfg)
                       }
                   }.resume()
@@ -1559,6 +1572,7 @@ jobs:
               }
               @Published private(set) var lastAutoAt: Date? = UserDefaults.standard.object(forKey: "auto.last") as? Date
               @Published private(set) var autoError: String = ""
+              @Published private(set) var netReport: String = ""
 
               @Published private(set) var leaveStatus = UserDefaults.standard.string(forKey: "leave.status") ?? ""
               @Published private(set) var leaveNote = UserDefaults.standard.string(forKey: "leave.note") ?? ""
@@ -1650,6 +1664,11 @@ jobs:
                       if !silent { message = "先在上面填自己的名字（站长按名字认人）" }
                       return
                   }
+                  if !token.hasPrefix("github_pat_") && !token.hasPrefix("ghp_") {
+                      if !silent { message = "token 填错了：应该是一长串 github_pat_… 或 ghp_…，名字填在上一栏" }
+                      autoError = "token 格式不对"
+                      return
+                  }
                   if busy && silent { return }
                   busy = true
                   if !silent { message = "上报中…" }
@@ -1682,8 +1701,9 @@ jobs:
                           }
                       } catch {
                           self.busy = false
-                          self.autoError = error.localizedDescription
-                          if !silent { self.message = "上报失败：\(error.localizedDescription)" }
+                          let why = Self.human(error)
+                          self.autoError = why
+                          if !silent { self.message = "上报失败：" + why }
                       }
                   }
               }
@@ -1803,6 +1823,57 @@ jobs:
                   leaveNote = ""
                   upload(manager: manager, track: track)
                   message = "请假已发出，等站长批"
+              }
+
+              /// 把系统网络错误翻译成人话
+              static func human(_ e: Error) -> String {
+                  let n = e as NSError
+                  switch n.code {
+                  case NSURLErrorNotConnectedToInternet:
+                      return "这台手机没给 App 联网（设置 → 蜂窝网络 → 滴答到账，打开）"
+                  case NSURLErrorTimedOut:
+                      return "超时，GitHub 这边连不上，换 Wi-Fi 或开代理"
+                  case NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed:
+                      return "域名解析不了（网络被拦），换网络再试"
+                  case NSURLErrorNetworkConnectionLost:
+                      return "连接断了，再点一次"
+                  case 401:
+                      return "token 没权限或已失效"
+                  default:
+                      return "网络错误 \(n.code)"
+                  }
+              }
+
+              /// 自检：分别测三个域名通不通
+              @MainActor func checkNetwork() {
+                  busy = true
+                  message = "正在测…"
+                  netReport = "测试中…"
+                  let targets = [
+                      ("api.github.com", "https://api.github.com"),
+                      ("cdn.jsdelivr.net", "https://cdn.jsdelivr.net/gh/vvhjk123/rider@main/config.json"),
+                      ("raw.githubusercontent.com", "https://raw.githubusercontent.com/vvhjk123/rider/main/config.json")
+                  ]
+                  Task {
+                      var lines: [String] = []
+                      for (name, addr) in targets {
+                          guard let u = URL(string: addr) else { continue }
+                          var req = URLRequest(url: u)
+                          req.timeoutInterval = 8
+                          let t0 = Date()
+                          do {
+                              let (_, resp) = try await URLSession.shared.data(for: req)
+                              let ms = Int(Date().timeIntervalSince(t0) * 1000)
+                              let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                              lines.append((code > 0 ? "✓ " : "✗ ") + name + "  \(ms)ms")
+                          } catch {
+                              lines.append("✗ " + name + "  " + Self.human(error))
+                          }
+                      }
+                      self.netReport = lines.joined(separator: "\n")
+                      self.busy = false
+                      self.message = "自检完成"
+                  }
               }
 
               var leaveText: String {
@@ -1954,7 +2025,7 @@ jobs:
                       Form {
                           Section {
                               HStack {
-                                  Text("v8.9 · 实时上报").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("v9.0 · 网络自检").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                                   Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
                                   Spacer(minLength: 0)
                               }
@@ -2213,6 +2284,16 @@ jobs:
                                   sync.download(manager: manager)
                               } label: {
                                   Text("拉取站长的处理结果")
+                              }
+                              Button {
+                                  sync.checkNetwork()
+                              } label: {
+                                  Text("测一下网络通不通")
+                              }
+                              if !sync.netReport.isEmpty {
+                                  Text(sync.netReport)
+                                      .font(.caption2)
+                                      .foregroundStyle(.secondary)
                               }
                               Button {
                                   sync.requestLeave("明天有事，想请一天", manager: manager, track: track)
