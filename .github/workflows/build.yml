@@ -75,17 +75,22 @@ jobs:
 
               // MARK: - 计价口径
 
+              private func cfg(_ key: String, _ fallback: Double) -> Double {
+                  let v = UserDefaults.standard.double(forKey: key)
+                  return v > 0 ? v : fallback
+              }
+
               private func hourFactor(_ date: Date) -> Double {
                   let h = Double(Calendar.current.component(.hour, from: date))
                        + Double(Calendar.current.component(.minute, from: date)) / 60.0
                   switch h {
-                  case 7..<9:      return 1.35   // 早高峰
-                  case 11..<13.5:  return 1.40   // 午高峰
-                  case 17..<20:    return 1.45   // 晚高峰
-                  case 20..<22:    return 1.20   // 夜高峰
-                  case 22..<24, 0..<6: return 1.00   // 深夜不打折
-                  case 13.5..<17:  return 1.00       // 下午低谷不打折
-                  default:         return 1.00
+                  case 7..<9:      return cfg("factorMorning", 1.35)   // 早高峰
+                  case 11..<13.5:  return cfg("factorNoon", 1.40)      // 午高峰
+                  case 17..<20:    return cfg("factorEvening", 1.45)   // 晚高峰
+                  case 20..<22:    return cfg("factorNight", 1.20)     // 夜高峰
+                  case 22..<24, 0..<6: return cfg("factorOther", 1.00) // 深夜不打折
+                  case 13.5..<17:  return cfg("factorOther", 1.00)     // 下午低谷不打折
+                  default:         return cfg("factorOther", 1.00)
                   }
               }
 
@@ -1400,6 +1405,104 @@ jobs:
               }
           }
           SWIFT_M
+          mkdir -p $(dirname App/RemoteConfig.swift)
+          cat > App/RemoteConfig.swift <<'SWIFT_N'
+          //
+          //  RemoteConfig.swift
+          //  远程配置：起步价、每小时单量、目标收入、各时段倍率都从 GitHub 上的一份 json 读。
+          //  以后调数字不用重新装 App，改 json 就行。
+          //
+
+          import Foundation
+          import Combine
+
+          struct RemoteConfig: Codable {
+              var version: String?
+              var note: String?
+              var basePrice: Double?
+              var ordersPerHour: Double?
+              var targetIncome: Double?
+              var factorMorning: Double?
+              var factorNoon: Double?
+              var factorEvening: Double?
+              var factorNight: Double?
+              var factorOther: Double?
+          }
+
+          final class ConfigCenter: ObservableObject {
+
+              static let shared = ConfigCenter()
+
+              /// 仓库是公开的，raw 链接不需要登录
+              static let url = "https://raw.githubusercontent.com/vvhjk123/rider/main/config.json"
+
+              @Published private(set) var note: String = ""
+              @Published private(set) var remoteVersion: String = ""
+              @Published private(set) var lastSync: Date?
+              @Published private(set) var lastError: String?
+              @Published private(set) var syncing = false
+
+              private init() {
+                  if let t = UserDefaults.standard.object(forKey: "cfg.lastSync") as? Date {
+                      lastSync = t
+                  }
+                  note = UserDefaults.standard.string(forKey: "cfg.note") ?? ""
+                  remoteVersion = UserDefaults.standard.string(forKey: "cfg.version") ?? ""
+              }
+
+              func sync() {
+                  guard let u = URL(string: Self.url) else { return }
+                  syncing = true
+                  lastError = nil
+                  var req = URLRequest(url: u)
+                  req.cachePolicy = .reloadIgnoringLocalCacheData
+                  req.timeoutInterval = 12
+                  URLSession.shared.dataTask(with: req) { data, _, err in
+                      DispatchQueue.main.async {
+                          self.syncing = false
+                          if let err = err {
+                              self.lastError = "连不上：\(err.localizedDescription)"
+                              return
+                          }
+                          guard let data = data,
+                                let cfg = try? JSONDecoder().decode(RemoteConfig.self, from: data) else {
+                              self.lastError = "配置格式不对"
+                              return
+                          }
+                          self.apply(cfg)
+                      }
+                  }.resume()
+              }
+
+              private func apply(_ cfg: RemoteConfig) {
+                  let ud = UserDefaults.standard
+                  if let v = cfg.basePrice, v > 0 { ud.set(v, forKey: "basePrice") }
+                  if let v = cfg.ordersPerHour, v > 0 { ud.set(v, forKey: "ordersPerHour") }
+                  if let v = cfg.targetIncome, v > 0 { ud.set(v, forKey: "targetIncome") }
+                  if let v = cfg.factorMorning { ud.set(v, forKey: "factorMorning") }
+                  if let v = cfg.factorNoon { ud.set(v, forKey: "factorNoon") }
+                  if let v = cfg.factorEvening { ud.set(v, forKey: "factorEvening") }
+                  if let v = cfg.factorNight { ud.set(v, forKey: "factorNight") }
+                  if let v = cfg.factorOther { ud.set(v, forKey: "factorOther") }
+
+                  ud.set(cfg.note ?? "", forKey: "cfg.note")
+                  ud.set(cfg.version ?? "", forKey: "cfg.version")
+                  ud.set(Date(), forKey: "cfg.lastSync")
+
+                  note = cfg.note ?? ""
+                  remoteVersion = cfg.version ?? ""
+                  lastSync = Date()
+                  objectWillChange.send()
+              }
+
+              var syncText: String {
+                  guard let d = lastSync else { return "还没同步过" }
+                  let f = DateFormatter()
+                  f.dateFormat = "MM-dd HH:mm"
+                  return "上次同步 " + f.string(from: d)
+              }
+          }
+          SWIFT_N
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -1422,6 +1525,7 @@ jobs:
               @StateObject private var loc = LocationKeeper.shared
               @StateObject private var track = TrackStore.shared
               @StateObject private var plan = PlanStore.shared
+              @StateObject private var cfg = ConfigCenter.shared
 
               private var isWorking: Bool { manager.isRunning }
 
@@ -1607,6 +1711,40 @@ jobs:
                                   .font(.footnote)
                           }
 
+                          Section {
+                              Button {
+                                  cfg.sync()
+                              } label: {
+                                  HStack {
+                                      if cfg.syncing {
+                                          ProgressView().padding(.trailing, 2)
+                                      }
+                                      Text(cfg.syncing ? "正在同步…" : "同步云端配置")
+                                      Spacer()
+                                      Text(cfg.remoteVersion.isEmpty ? "未取到版本" : "云端 v" + cfg.remoteVersion)
+                                          .font(.caption)
+                                          .foregroundStyle(.secondary)
+                                  }
+                              }
+                              if !cfg.note.isEmpty {
+                                  Text(cfg.note)
+                                      .font(.footnote)
+                                      .foregroundStyle(.secondary)
+                              }
+                              HStack {
+                                  Text("状态")
+                                  Spacer()
+                                  Text(cfg.lastError ?? cfg.syncText)
+                                      .font(.caption)
+                                      .foregroundStyle(cfg.lastError == nil ? Color.secondary : Color.red)
+                              }
+                          } header: {
+                              Text("云端配置")
+                          } footer: {
+                              Text("起步价、每小时单量、目标收入、各时段倍率都存在 GitHub 上的一份 json 里。改数字不用重装 App，点一下同步就生效。")
+                                  .font(.footnote)
+                          }
+
                           Section("计价") {
                               numberRow("起步价（元/单）", value: $basePrice, placeholder: "2.5")
                               numberRow("目标收入（元/天）", value: $targetIncome, placeholder: "180")
@@ -1683,6 +1821,7 @@ jobs:
                       }
                       .navigationTitle("滴答到账")
                       .onAppear {
+                          cfg.sync()
                           manager.refreshNow()
                           if deepKeepAlive && !loc.isRunning { loc.start() }
                       }
