@@ -236,6 +236,7 @@ jobs:
                   await activity.update(.init(state: state, staleDate: now.addingTimeInterval(900)))
                   activityCount = Activity<RiderAttributes>.activities.count
                   lastPushAt = now
+                  PlanStore.shared.note(earned: earned)
               }
 
               func stop() async {
@@ -904,6 +905,501 @@ jobs:
               }
           }
           SWIFT_K
+          mkdir -p $(dirname App/PlanStore.swift)
+          cat > App/PlanStore.swift <<'SWIFT_L'
+          //
+          //  PlanStore.swift
+          //  开销计划：把每月固定花销 + 想买的东西录进来，
+          //  每天赚到的钱自动按「账单 → 心愿 → 自由花」排好队。
+          //
+
+          import Foundation
+          import Combine
+
+          struct Bill: Identifiable, Codable, Equatable {
+              var id = UUID()
+              var name: String
+              var amount: Double
+              var day: Int = 1
+          }
+
+          struct Wish: Identifiable, Codable, Equatable {
+              var id = UUID()
+              var name: String
+              var price: Double
+              var priority: Int = 1
+          }
+
+          struct WishLine: Identifiable {
+              let id: UUID
+              let wish: Wish
+              let got: Double
+              let daysLeft: Int?
+              var progress: Double { wish.price <= 0 ? 1 : min(got / wish.price, 1) }
+              var remain: Double { max(wish.price - got, 0) }
+          }
+
+          struct DayPlan {
+              var bills: Double = 0
+              var wish: Double = 0
+              var free: Double = 0
+              var wishName: String = ""
+          }
+
+          final class PlanStore: ObservableObject {
+
+              static let shared = PlanStore()
+
+              @Published var bills: [Bill] = []
+              @Published var wishes: [Wish] = []
+              @Published private(set) var pool: Double = 0          // 攒下来、还没花进心愿的钱
+
+              private let billsKey = "plan.bills.v1"
+              private let wishesKey = "plan.wishes.v1"
+              private let poolKey = "plan.pool.v1"
+              private let logKey = "plan.log.v1"
+              private let dayKey = "plan.lastday.v1"
+              private var log: [String: Double] = [:]
+
+              private init() {
+                  load()
+                  settle()
+              }
+
+              // MARK: - 算账
+
+              /// 每月固定开销合计
+              var monthlyBills: Double { bills.reduce(0) { $0 + $1.amount } }
+
+              /// 摊到每天要留多少
+              var dailyBillShare: Double { monthlyBills / 30 }
+
+              var dailyTarget: Double {
+                  let v = UserDefaults.standard.double(forKey: "targetIncome")
+                  return v > 0 ? v : 180
+              }
+
+              /// 每天大概能剩下多少（目标收入 − 每日份子）
+              var dailySurplus: Double { max(dailyTarget - dailyBillShare, 0) }
+
+              var sortedWishes: [Wish] { wishes.sorted { $0.priority < $1.priority } }
+
+              /// 今天这笔钱怎么分
+              func plan(forToday amount: Double) -> DayPlan {
+                  var left = max(amount, 0)
+                  var p = DayPlan()
+                  p.bills = min(left, dailyBillShare)
+                  left -= p.bills
+
+                  var poolLeft = pool
+                  for w in sortedWishes {
+                      let stillNeed = max(w.price - min(poolLeft, w.price), 0)
+                      poolLeft = max(poolLeft - w.price, 0)
+                      guard stillNeed > 0, left > 0 else { continue }
+                      let give = min(left, stillNeed)
+                      p.wish += give
+                      p.wishName = w.name
+                      left -= give
+                      break
+                  }
+                  p.free = left
+                  return p
+              }
+
+              /// 心愿进度：池子从优先级高的开始依次填
+              func wishLines() -> [WishLine] {
+                  var left = pool
+                  var out: [WishLine] = []
+                  for w in sortedWishes {
+                      let got = min(left, w.price)
+                      left = max(left - w.price, 0)
+                      var days: Int? = nil
+                      if w.price > got, dailySurplus > 0 {
+                          days = Int(ceil((w.price - got) / dailySurplus))
+                      }
+                      out.append(WishLine(id: w.id, wish: w, got: got, daysLeft: days))
+                  }
+                  return out
+              }
+
+              /// 心愿全部买完、还剩多少自由钱
+              var freeAfterWishes: Double { max(pool - wishes.reduce(0) { $0 + $1.price }, 0) }
+
+              // MARK: - 记账
+
+              /// App 每次刷新收入时喂进来，按天记下当天最高值
+              func note(earned: Double) {
+                  let k = Self.key(Date())
+                  if earned > (log[k] ?? 0) {
+                      log[k] = earned
+                      save()
+                  }
+              }
+
+              /// 跨天了：把过去每天的结余累进池子
+              func settle() {
+                  let today = Self.key(Date())
+                  guard let last = UserDefaults.standard.string(forKey: dayKey) else {
+                      UserDefaults.standard.set(today, forKey: dayKey)
+                      save()
+                      return
+                  }
+                  if last == today { return }
+
+                  var cursor = Self.date(from: last) ?? Date()
+                  var guardCount = 0
+                  while Self.key(cursor) != today && guardCount < 400 {
+                      let k = Self.key(cursor)
+                      if let earn = log[k] {
+                          pool += max(earn - dailyBillShare, 0)
+                      }
+                      cursor = Calendar.current.date(byAdding: .day, value: 1, to: cursor) ?? Date()
+                      guardCount += 1
+                  }
+                  UserDefaults.standard.set(today, forKey: dayKey)
+                  save()
+              }
+
+              // MARK: - 增删
+
+              func addBill(_ b: Bill) { bills.append(b); save() }
+              func removeBill(at offsets: IndexSet) { bills.remove(atOffsets: offsets); save() }
+              func addWish(_ w: Wish) {
+                  var n = w
+                  n.priority = (wishes.map { $0.priority }.max() ?? 0) + 1
+                  wishes.append(n); save()
+              }
+              func removeWish(at offsets: IndexSet) { wishes.remove(atOffsets: offsets); save() }
+
+              func resetPool() { pool = 0; save() }
+
+              // MARK: - 存盘
+
+              private static func key(_ d: Date) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyy-MM-dd"
+                  return f.string(from: d)
+              }
+
+              private static func date(from key: String) -> Date? {
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyy-MM-dd"
+                  return f.date(from: key)
+              }
+
+              private func load() {
+                  let ud = UserDefaults.standard
+                  if let d = ud.data(forKey: billsKey), let v = try? JSONDecoder().decode([Bill].self, from: d) { bills = v }
+                  if let d = ud.data(forKey: wishesKey), let v = try? JSONDecoder().decode([Wish].self, from: d) { wishes = v }
+                  if let d = ud.data(forKey: logKey), let v = try? JSONDecoder().decode([String: Double].self, from: d) { log = v }
+                  pool = ud.double(forKey: poolKey)
+              }
+
+              private func save() {
+                  let ud = UserDefaults.standard
+                  if let d = try? JSONEncoder().encode(bills) { ud.set(d, forKey: billsKey) }
+                  if let d = try? JSONEncoder().encode(wishes) { ud.set(d, forKey: wishesKey) }
+                  if let d = try? JSONEncoder().encode(log) { ud.set(d, forKey: logKey) }
+                  ud.set(pool, forKey: poolKey)
+              }
+          }
+          SWIFT_L
+          mkdir -p $(dirname App/PlanView.swift)
+          cat > App/PlanView.swift <<'SWIFT_M'
+          //
+          //  PlanView.swift
+          //  开销计划：固定账单 + 心愿单 + 今天的钱怎么分
+          //
+
+          import SwiftUI
+
+          struct PlanView: View {
+
+              @ObservedObject private var plan = PlanStore.shared
+              @ObservedObject private var manager = LiveActivityManager.shared
+
+              @State private var showAddBill = false
+              @State private var showAddWish = false
+
+              private var today: DayPlan { plan.plan(forToday: manager.earned) }
+
+              var body: some View {
+                  Form {
+                      Section {
+                          HStack(alignment: .top, spacing: 16) {
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text("每月固定开销").font(.caption).foregroundStyle(.secondary)
+                                  Text("¥" + money0(plan.monthlyBills))
+                                      .font(.system(size: 26, weight: .heavy, design: .rounded))
+                                      .monospacedDigit()
+                                      .foregroundStyle(.primary)
+                                  Text("每天要留 ¥" + money1(plan.dailyBillShare))
+                                      .font(.caption)
+                                      .foregroundStyle(.secondary)
+                              }
+                              Spacer(minLength: 0)
+                              VStack(alignment: .trailing, spacing: 2) {
+                                  Text("可支配池").font(.caption).foregroundStyle(.secondary)
+                                  Text("¥" + money1(plan.pool))
+                                      .font(.system(size: 26, weight: .heavy, design: .rounded))
+                                      .monospacedDigit()
+                                      .foregroundStyle(.green)
+                                  Text("一天剩 ¥" + money1(plan.dailySurplus))
+                                      .font(.caption)
+                                      .foregroundStyle(.secondary)
+                              }
+                          }
+                      } header: {
+                          Text("总览")
+                      }
+
+                      Section {
+                          AllocationBar(bills: today.bills, wish: today.wish, free: today.free)
+                              .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 6, trailing: 16))
+
+                          HStack(spacing: 6) {
+                              dot(.orange); Text("账单 ¥" + money1(today.bills))
+                              Spacer()
+                              dot(.blue); Text("心愿 ¥" + money1(today.wish))
+                              Spacer()
+                              dot(.green); Text("自由 ¥" + money1(today.free))
+                          }
+                          .font(.caption)
+                          .foregroundStyle(.secondary)
+
+                          if !today.wishName.isEmpty {
+                              Text("今天这笔钱，先扣房租水电那类份子钱，再给「\(today.wishName)」攒 ¥\(money1(today.wish))。")
+                                  .font(.footnote)
+                                  .foregroundStyle(.secondary)
+                          }
+                      } header: {
+                          Text("今天的 ¥\(money1(manager.earned)) 怎么分")
+                      } footer: {
+                          Text("顺序固定：先留出当月固定开销的日份子，再按优先级填心愿，剩下的才是能随便花的。")
+                              .font(.footnote)
+                      }
+
+                      Section {
+                          ForEach(plan.bills) { b in
+                              HStack {
+                                  VStack(alignment: .leading, spacing: 2) {
+                                      Text(b.name)
+                                      Text("每月 \(b.day) 号")
+                                          .font(.caption)
+                                          .foregroundStyle(.secondary)
+                                  }
+                                  Spacer(minLength: 0)
+                                  Text("¥" + money1(b.amount))
+                                      .monospacedDigit()
+                              }
+                          }
+                          .onDelete { plan.removeBill(at: $0) }
+
+                          Button {
+                              showAddBill = true
+                          } label: {
+                              Label("加一笔固定开销", systemImage: "plus.circle.fill")
+                          }
+                      } header: {
+                          Text("每月固定开销")
+                      } footer: {
+                          Text("房租、水电网、话费、还款、烟钱饭钱……粗略估算就行，按月填。")
+                              .font(.footnote)
+                      }
+
+                      Section {
+                          ForEach(plan.wishLines()) { line in
+                              VStack(alignment: .leading, spacing: 6) {
+                                  HStack {
+                                      Text(line.wish.name)
+                                      Spacer(minLength: 0)
+                                      Text("¥" + money1(line.got) + " / " + money1(line.wish.price))
+                                          .font(.caption)
+                                          .monospacedDigit()
+                                          .foregroundStyle(.secondary)
+                                  }
+                                  ProgressView(value: line.progress)
+                                      .tint(line.progress >= 1 ? .green : .blue)
+                                  Text(line.progress >= 1
+                                       ? "攒够了，可以下单了"
+                                       : "还差 ¥\(money1(line.remain))" + (line.daysLeft.map { " · 照这个速度约 \($0) 天" } ?? ""))
+                                      .font(.caption2)
+                                      .foregroundStyle(line.progress >= 1 ? .green : .secondary)
+                              }
+                              .padding(.vertical, 2)
+                          }
+                          .onDelete { idx in
+                              let ids = plan.wishLines().map { $0.id }
+                              var real = IndexSet()
+                              for i in idx { if i < ids.count, let k = plan.wishes.firstIndex(where: { $0.id == ids[i] }) { real.insert(k) } }
+                              plan.removeWish(at: real)
+                          }
+
+                          Button {
+                              showAddWish = true
+                          } label: {
+                              Label("想买点什么", systemImage: "plus.circle.fill")
+                          }
+                      } header: {
+                          Text("想买的东西")
+                      } footer: {
+                          Text("池子里的钱只会按顺序填最上面那个，买完自动填下一个。优先级按添加顺序排。")
+                              .font(.footnote)
+                      }
+
+                      Section {
+                          Button(role: .destructive) {
+                              plan.resetPool()
+                          } label: {
+                              Text("清空可支配池（重新开始攒）")
+                          }
+                      } footer: {
+                          Text("每天零点后，当天赚的钱减去日份子，剩下的自动进可支配池。没开 App 的那天不计。")
+                              .font(.footnote)
+                      }
+                  }
+                  .navigationTitle("开销计划")
+                  .navigationBarTitleDisplayMode(.inline)
+                  .onAppear { plan.settle() }
+                  .sheet(isPresented: $showAddBill) {
+                      AddBillSheet { plan.addBill($0) }
+                  }
+                  .sheet(isPresented: $showAddWish) {
+                      AddWishSheet { plan.addWish($0) }
+                  }
+              }
+
+              private func dot(_ c: Color) -> some View {
+                  Circle().fill(c).frame(width: 7, height: 7)
+              }
+
+              private func money0(_ v: Double) -> String { String(format: "%.0f", v) }
+              private func money1(_ v: Double) -> String { String(format: "%.1f", v) }
+          }
+
+          /// 三段分配条
+          struct AllocationBar: View {
+              var bills: Double
+              var wish: Double
+              var free: Double
+
+              var body: some View {
+                  GeometryReader { geo in
+                      let total = max(bills + wish + free, 0.001)
+                      HStack(spacing: 2) {
+                          RoundedRectangle(cornerRadius: 4).fill(Color.orange)
+                              .frame(width: max(geo.size.width * bills / total, bills > 0 ? 3 : 0))
+                          RoundedRectangle(cornerRadius: 4).fill(Color.blue)
+                              .frame(width: max(geo.size.width * wish / total, wish > 0 ? 3 : 0))
+                          RoundedRectangle(cornerRadius: 4).fill(Color.green)
+                              .frame(width: max(geo.size.width * free / total, free > 0 ? 3 : 0))
+                      }
+                  }
+                  .frame(height: 12)
+              }
+          }
+
+          // MARK: - 添加账单
+
+          struct AddBillSheet: View {
+              @Environment(\.dismiss) private var dismiss
+              var onAdd: (Bill) -> Void
+
+              @State private var name = ""
+              @State private var amountText = ""
+              @State private var dayText = "1"
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("这一笔是什么") {
+                              TextField("房租 / 水电网 / 话费 / 还款…", text: $name)
+                          }
+                          Section("多少钱、每月几号") {
+                              HStack {
+                                  Text("金额")
+                                  Spacer()
+                                  TextField("0", text: $amountText)
+                                      .keyboardType(.decimalPad)
+                                      .multilineTextAlignment(.trailing)
+                              }
+                              HStack {
+                                  Text("每月几号")
+                                  Spacer()
+                                  TextField("1", text: $dayText)
+                                      .keyboardType(.numberPad)
+                                      .multilineTextAlignment(.trailing)
+                              }
+                          }
+                      }
+                      .navigationTitle("加一笔开销")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("取消") { dismiss() }
+                          }
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("存") {
+                                  let amount = Double(amountText) ?? 0
+                                  let day = min(max(Int(dayText) ?? 1, 1), 31)
+                                  if !name.isEmpty, amount > 0 {
+                                      onAdd(Bill(name: name, amount: amount, day: day))
+                                  }
+                                  dismiss()
+                              }
+                              .disabled(name.isEmpty || (Double(amountText) ?? 0) <= 0)
+                          }
+                      }
+                  }
+              }
+          }
+
+          // MARK: - 添加心愿
+
+          struct AddWishSheet: View {
+              @Environment(\.dismiss) private var dismiss
+              var onAdd: (Wish) -> Void
+
+              @State private var name = ""
+              @State private var priceText = ""
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section("想买什么") {
+                              TextField("手机 / 电动车 / 鞋 / 电饭锅…", text: $name)
+                          }
+                          Section("多少钱") {
+                              HStack {
+                                  Text("价格")
+                                  Spacer()
+                                  TextField("0", text: $priceText)
+                                      .keyboardType(.decimalPad)
+                                      .multilineTextAlignment(.trailing)
+                              }
+                          }
+                      }
+                      .navigationTitle("加一个心愿")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("取消") { dismiss() }
+                          }
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("存") {
+                                  let price = Double(priceText) ?? 0
+                                  if !name.isEmpty, price > 0 {
+                                      onAdd(Wish(name: name, price: price))
+                                  }
+                                  dismiss()
+                              }
+                              .disabled(name.isEmpty || (Double(priceText) ?? 0) <= 0)
+                          }
+                      }
+                  }
+              }
+          }
+          SWIFT_M
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -925,6 +1421,7 @@ jobs:
               @Environment(\.scenePhase) private var scenePhase
               @StateObject private var loc = LocationKeeper.shared
               @StateObject private var track = TrackStore.shared
+              @StateObject private var plan = PlanStore.shared
 
               private var isWorking: Bool { manager.isRunning }
 
@@ -946,6 +1443,32 @@ jobs:
                                       .foregroundStyle(.secondary)
                               }
                               .padding(.vertical, 6)
+                          }
+
+                          Section {
+                              NavigationLink {
+                                  PlanView()
+                              } label: {
+                                  HStack(spacing: 12) {
+                                      Image(systemName: "chart.pie.fill")
+                                          .font(.title3)
+                                          .foregroundStyle(.orange)
+                                      VStack(alignment: .leading, spacing: 2) {
+                                          Text("开销计划")
+                                              .font(.headline)
+                                          Text("每月固定 ¥" + String(format: "%.0f", plan.monthlyBills)
+                                               + " · 可支配池 ¥" + String(format: "%.1f", plan.pool))
+                                              .font(.caption)
+                                              .foregroundStyle(.secondary)
+                                      }
+                                      Spacer(minLength: 0)
+                                  }
+                              }
+                          } footer: {
+                              Text(isWorking
+                                   ? "今天的钱怎么分、心愿还差几天，点进去看。"
+                                   : "先把每月开销和想买的东西写进去，跑起来它就自动帮你排。")
+                                  .font(.footnote)
                           }
 
                           Section {
