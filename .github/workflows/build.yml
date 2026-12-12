@@ -200,6 +200,13 @@ jobs:
                   Task { await push() }
               }
 
+              /// 打开 App 时立刻对齐一次
+              func refreshNow() {
+                  guard isRunning else { return }
+                  earned = recalc()
+                  Task { await push() }
+              }
+
               private func scheduleRefresh() {
                   refreshTask?.cancel()
                   refreshTask = Task { [weak self] in
@@ -249,8 +256,9 @@ jobs:
           cat > App/SilentKeeper.swift <<'SWIFT_C'
           //
           //  SilentKeeper.swift
-          //  循环播放一段静音音频，让 App 在后台保持运行，
-          //  这样灵动岛/锁屏的金额才能持续刷新（iOS 不会自己算钱）。
+          //  循环播放一段“几乎无声”的音轨，尽量让 App 在后台存活，
+          //  好让灵动岛能持续刷新。注意：iOS 不给第三方后台定时器，
+          //  这条路在部分系统版本上会被挂起——所以岛的界面不依赖它也能看懂。
           //
 
           import Foundation
@@ -271,12 +279,12 @@ jobs:
                       try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
                       try session.setActive(true)
                   } catch {
-                      // 音频会话失败也不影响功能，只是后台可能被挂起
+                      // 音频会话失败也不影响前台使用
                   }
-                  guard let data = Self.silentWAV() else { return }
+                  guard let data = Self.tinyWAV() else { return }
                   player = try? AVAudioPlayer(data: data)
                   player?.numberOfLoops = -1
-                  player?.volume = 0
+                  player?.volume = 1.0          // 波形本身只有 ±1/32767，等于听不见
                   player?.prepareToPlay()
                   player?.play()
               }
@@ -286,11 +294,12 @@ jobs:
                   player = nil
               }
 
-              /// 生成 1 秒 8kHz 单声道 8bit 的静音 WAV
-              private static func silentWAV() -> Data? {
-                  let sampleRate = 8000
+              /// 1 秒 44.1kHz 16bit 单声道，振幅 ±1 的极低电平波形（听不见，但不是全零）
+              private static func tinyWAV() -> Data? {
+                  let sampleRate = 44100
                   let samples = sampleRate
                   var d = Data()
+                  let dataBytes = samples * 2
 
                   func le32(_ v: UInt32) {
                       var x = v.littleEndian
@@ -302,19 +311,27 @@ jobs:
                   }
 
                   d.append(contentsOf: Array("RIFF".utf8))
-                  le32(UInt32(36 + samples))
+                  le32(UInt32(36 + dataBytes))
                   d.append(contentsOf: Array("WAVE".utf8))
                   d.append(contentsOf: Array("fmt ".utf8))
                   le32(16)
                   le16(1)                                   // PCM
                   le16(1)                                   // 单声道
                   le32(UInt32(sampleRate))
-                  le32(UInt32(sampleRate))                  // byte rate = rate * 1 * 1
-                  le16(1)                                   // block align
-                  le16(8)                                   // 8 bit
+                  le32(UInt32(sampleRate * 2))              // byte rate
+                  le16(2)                                   // block align
+                  le16(16)                                  // 16 bit
                   d.append(contentsOf: Array("data".utf8))
-                  le32(UInt32(samples))
-                  d.append(Data(repeating: 128, count: samples))  // 8bit 无符号静音值
+                  le32(UInt32(dataBytes))
+
+                  var pcm = Data(capacity: dataBytes)
+                  for i in 0..<samples {
+                      // 交替 ±1，振幅恒定，不会有低频嗡声
+                      let v: Int16 = (i % 2 == 0) ? 1 : -1
+                      var x = v.littleEndian
+                      pcm.append(Data(bytes: &x, count: 2))
+                  }
+                  d.append(pcm)
                   return d
               }
           }
@@ -431,14 +448,14 @@ jobs:
                       Form {
                           Section {
                               VStack(alignment: .leading, spacing: 2) {
-                                  Text(isWorking ? "本次预计收入" : "还没上班")
+                                  Text(isWorking ? "本次已入账" : "还没上班")
                                       .font(.footnote)
                                       .foregroundStyle(.secondary)
-                                  Text("¥" + String(format: "%.2f", manager.earned))
+                                  Text("¥" + String(format: "%.2f", manager.booked))
                                       .font(.system(size: 40, weight: .heavy, design: .rounded))
                                       .monospacedDigit()
                                       .foregroundStyle(isWorking ? .orange : .secondary)
-                                  Text("已入账 ¥" + String(format: "%.2f", manager.booked) + " · 本次 \(manager.sessionOrders) 单 · 今日 \(manager.orders) 单")
+                                  Text("预计 ¥" + String(format: "%.2f", manager.earned) + " · 本次 \(manager.sessionOrders) 单 · 今日 \(manager.orders) 单")
                                       .font(.footnote)
                                       .foregroundStyle(.secondary)
                               }
@@ -547,6 +564,7 @@ jobs:
                           .foregroundStyle(.secondary)
                       }
                       .navigationTitle("滴答到账")
+                      .onAppear { manager.refreshNow() }
                   }
               }
 
@@ -613,19 +631,19 @@ jobs:
                       DynamicIsland {
                           DynamicIslandExpandedRegion(.leading) {
                               VStack(alignment: .leading, spacing: 0) {
-                                  Text("预计收入")
+                                  Text("已入账")
                                       .font(.system(size: 10, weight: .semibold))
                                       .foregroundStyle(.white.opacity(0.5))
-                                  Text("¥" + money2(context.state.earned))
+                                  Text("¥" + money2(context.state.booked))
                                       .font(.system(size: 24, weight: .heavy, design: .rounded))
                                       .monospacedDigit()
                                       .foregroundStyle(.orange)
                                       .minimumScaleFactor(0.7)
                                       .lineLimit(1)
-                                  Text("已入账 ¥" + money2(context.state.booked))
+                                  Text("预计 ¥" + money2(context.state.earned))
                                       .font(.system(size: 9.5, weight: .semibold))
                                       .monospacedDigit()
-                                      .foregroundStyle(.white.opacity(0.55))
+                                      .foregroundStyle(.white.opacity(0.5))
                                       .lineLimit(1)
                               }
                               .padding(.leading, 2)
@@ -652,7 +670,7 @@ jobs:
                                       .tint(.orange)
 
                                   HStack(spacing: 8) {
-                                      Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.earned, 0)))
+                                      Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.booked, 0)))
                                           .foregroundStyle(.orange.opacity(0.95))
                                           .monospacedDigit()
                                       Spacer(minLength: 0)
@@ -675,7 +693,7 @@ jobs:
                           }
 
                       } compactLeading: {
-                          Text("¥" + money1(context.state.earned))
+                          Text("¥" + money2(context.state.booked))
                               .font(.system(size: 13, weight: .heavy, design: .rounded))
                               .monospacedDigit()
                               .foregroundStyle(.orange)
@@ -689,7 +707,7 @@ jobs:
                               .frame(maxWidth: 46)
 
                       } minimal: {
-                          Text("¥" + money0(context.state.earned))
+                          Text("¥" + money0(context.state.booked))
                               .font(.system(size: 10, weight: .bold, design: .rounded))
                               .monospacedDigit()
                               .foregroundStyle(.orange)
@@ -699,7 +717,7 @@ jobs:
               }
 
               private func progress(_ state: RiderAttributes.ContentState) -> Double {
-                  min(max(state.earned / max(state.targetIncome, 1), 0), 1)
+                  min(max(state.booked / max(state.targetIncome, 1), 0), 1)
               }
           }
 
@@ -711,17 +729,17 @@ jobs:
                   VStack(spacing: 10) {
                       HStack(alignment: .lastTextBaseline) {
                           VStack(alignment: .leading, spacing: 1) {
-                              Text("预计收入")
+                              Text("已入账")
                                   .font(.system(size: 10, weight: .semibold))
                                   .foregroundStyle(.white.opacity(0.5))
-                              Text("¥" + money2(context.state.earned))
+                              Text("¥" + money2(context.state.booked))
                                   .font(.system(size: 32, weight: .heavy, design: .rounded))
                                   .monospacedDigit()
                                   .foregroundStyle(.orange)
-                              Text("已入账 ¥" + money2(context.state.booked))
+                              Text("预计 ¥" + money2(context.state.earned))
                                   .font(.system(size: 10.5, weight: .semibold))
                                   .monospacedDigit()
-                                  .foregroundStyle(.white.opacity(0.6))
+                                  .foregroundStyle(.white.opacity(0.55))
                           }
 
                           Spacer(minLength: 0)
@@ -737,12 +755,12 @@ jobs:
                           }
                       }
 
-                      ProgressView(value: min(max(context.state.earned / max(context.state.targetIncome, 1), 0), 1))
+                      ProgressView(value: min(max(context.state.booked / max(context.state.targetIncome, 1), 0), 1))
                           .progressViewStyle(.linear)
                           .tint(.orange)
 
                       HStack(spacing: 10) {
-                          Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.earned, 0)))
+                          Text("还差 ¥" + money1(max(context.state.targetIncome - context.state.booked, 0)))
                               .foregroundStyle(.orange.opacity(0.95))
                               .monospacedDigit()
                           Spacer(minLength: 0)
