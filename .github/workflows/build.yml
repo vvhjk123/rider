@@ -3295,7 +3295,7 @@ jobs:
           cat > App/ContentView.swift <<'SWIFT_E'
           //
           //  ContentView.swift
-          //  底部四个选项卡：跑单 / 轨迹 / 动态 / 设置
+          //  底部三个选项卡：跑单 / 轨迹 / 设置（全部本地，不联网、不共享）
           //
 
           import SwiftUI
@@ -3306,8 +3306,6 @@ jobs:
               @StateObject private var manager = LiveActivityManager.shared
               @StateObject private var loc = LocationKeeper.shared
               @StateObject private var track = TrackStore.shared
-              @StateObject private var cfg = ConfigCenter.shared
-              @StateObject private var sync = SyncRemote.shared
               @AppStorage("deepKeepAlive") private var deepKeepAlive: Bool = true
               @Environment(\.scenePhase) private var scenePhase
               @State private var tab = 0
@@ -3320,8 +3318,6 @@ jobs:
                               WorkTab()
                           case 1:
                               TrackTab()
-                          case 2:
-                              FeedTab()
                           default:
                               SettingsTab()
                           }
@@ -3332,22 +3328,14 @@ jobs:
                   }
                   .background(linkYellow)
                   .onAppear {
-                      sync.run(manager: manager, track: track)
-                      if sync.autoOn && !loc.isRunning { loc.start() }
-                      cfg.sync()
                       manager.refreshNow()
                       if deepKeepAlive && !loc.isRunning { loc.start() }
                   }
                   .onChange(of: scenePhase) { phase in
                       if phase == .active {
                           manager.refreshNow()
-                          sync.run(manager: manager, track: track)
-                          if sync.autoOn && !loc.isRunning { loc.start() }
+                          if deepKeepAlive && !loc.isRunning { loc.start() }
                       }
-                  }
-                  .onChange(of: sync.autoOn) { _ in
-                      sync.run(manager: manager, track: track)
-                      if sync.autoOn && !loc.isRunning { loc.start() }
                   }
               }
           }
@@ -3359,13 +3347,12 @@ jobs:
               private let items: [(String, String)] = [
                   ("bolt.fill", "跑单"),
                   ("map.fill", "轨迹"),
-                  ("location.fill", "Today"),
                   ("gearshape.fill", "设置")
               ]
 
               var body: some View {
                   HStack(spacing: 4) {
-                      ForEach(0..<4, id: \.self) { i in
+                      ForEach(0..<3, id: \.self) { i in
                           Button {
                               sel = i
                           } label: {
@@ -3424,8 +3411,8 @@ jobs:
               private var moneySection: some View {
                   Section {
                       HStack(spacing: 6) {
-                          Text("v9.7 · 卡片版").font(.caption2.weight(.bold)).foregroundStyle(didaInk.opacity(0.75))
-                          Text("账号登录 · 打开即连").font(.caption2).foregroundStyle(didaInk.opacity(0.55))
+                          Text("v9.9 · 本地版").font(.caption2.weight(.bold)).foregroundStyle(didaInk.opacity(0.75))
+                          Text("只存本机 · 不连网").font(.caption2).foregroundStyle(didaInk.opacity(0.55))
                           Spacer(minLength: 0)
                       }
                       VStack(alignment: .leading, spacing: 2) {
@@ -3683,65 +3670,20 @@ jobs:
               }
           }
 
-          // MARK: - 动态
-
-          struct FeedTab: View {
-              var body: some View {
-                  NavigationStack {
-                      ShareView()
-                  }
-              }
-          }
-
           // MARK: - 设置
 
           struct SettingsTab: View {
-              @StateObject private var cfg = ConfigCenter.shared
               @StateObject private var loc = LocationKeeper.shared
               @AppStorage("deepKeepAlive") private var deepKeepAlive: Bool = true
 
               var body: some View {
                   NavigationStack {
                       Form {
-                          AccountCard()
-                          cloudSection
                           keepSection
                           networkSection
                       }
                       .navigationTitle("设置")
                       .navigationBarTitleDisplayMode(.inline)
-                  }
-              }
-
-              private var cloudSection: some View {
-                  Section {
-                      Button {
-                          cfg.sync()
-                      } label: {
-                          HStack {
-                              if cfg.syncing { ProgressView().padding(.trailing, 2) }
-                              Text(cfg.syncing ? "正在同步…" : "同步云端配置")
-                              Spacer()
-                              Text(cfg.remoteVersion.isEmpty ? "未取到版本" : "云端 v" + cfg.remoteVersion)
-                                  .font(.caption)
-                                  .foregroundStyle(.secondary)
-                          }
-                      }
-                      if !cfg.note.isEmpty {
-                          Text(cfg.note).font(.footnote).foregroundStyle(.secondary)
-                      }
-                      HStack {
-                          Text("状态")
-                          Spacer()
-                          Text(cfg.lastError ?? cfg.syncText)
-                              .font(.caption)
-                              .foregroundStyle(cfg.lastError == nil ? Color.secondary : Color.red)
-                      }
-                  } header: {
-                      Text("云端配置")
-                  } footer: {
-                      Text("起步价、每小时单量、目标收入、各时段倍率存在 GitHub 上一份 json 里，改数字不用重装。")
-                          .font(.footnote)
                   }
               }
 
@@ -3782,9 +3724,9 @@ jobs:
                       HStack {
                           Text("App 版本")
                           Spacer()
-                          Text("v9.7").foregroundStyle(.secondary)
+                          Text("v9.9").foregroundStyle(.secondary)
                       }
-                      Text("滴答到账 · 账号登录 · 位置共享 · 四个选项卡")
+                      Text("滴答到账 · 本地记账 · 不联网 · 三个选项卡")
                           .font(.caption2)
                           .foregroundStyle(.secondary)
                   } header: {
@@ -3825,10 +3767,6 @@ jobs:
               var body: some Scene {
                   WindowGroup {
                       ContentView()
-                          .onAppear {
-                              // 一启动就把自己的位置挂上去，之后每 60 秒推一次仓库
-                              ShareBoard.shared.start()
-                          }
                   }
               }
           }
