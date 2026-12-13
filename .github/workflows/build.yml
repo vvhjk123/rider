@@ -2717,166 +2717,78 @@ jobs:
               }
           }
 
+          // MARK: - LinkUp 风格的主题色
+
+          let didaYellow = Color(red: 0.98, green: 0.80, blue: 0.26)
+          let didaInk = Color(red: 0.11, green: 0.11, blue: 0.13)
+          let didaCard = Color.white
+          let didaPurple = Color(red: 0.55, green: 0.42, blue: 0.92)
+
+          struct ShareLine: Identifiable {
+              let id: String
+              var title: String
+              var detail: String
+              var who: String
+              var when: Date
+              var hot: Bool
+          }
+
+          // MARK: - 动态页（LinkUp 那种卡片流）
+
           struct ShareView: View {
               @ObservedObject private var board = ShareBoard.shared
+              @State private var busy = false
 
               private var others: [ShareDevice] {
                   board.devices.filter { $0.name != SyncRemote.shared.safeName }
               }
-              private var mine: ShareDevice? {
-                  board.devices.first { $0.name == SyncRemote.shared.safeName }
+
+              private var lines: [ShareLine] {
+                  var out: [ShareLine] = []
+                  for d in board.devices {
+                      for e in d.events {
+                          out.append(ShareLine(id: d.name + "-\(e.t)-\(e.title)",
+                                               title: e.title,
+                                               detail: d.place.isEmpty ? e.detail : ("在「" + d.place + "」"),
+                                               who: d.name,
+                                               when: e.date,
+                                               hot: d.place.isEmpty == false))
+                      }
+                  }
+                  for e in board.myEvents {
+                      out.append(ShareLine(id: "me-\(e.t)-\(e.title)",
+                                           title: e.title,
+                                           detail: board.myPlace.isEmpty ? e.detail : ("在「" + board.myPlace + "」"),
+                                           who: "我",
+                                           when: e.date,
+                                           hot: true))
+                  }
+                  out.sort { $0.when > $1.when }
+                  return Array(out.prefix(40))
               }
 
               var body: some View {
-                  List {
-                      Section {
-                          HStack {
-                              Text("我在")
-                              Spacer()
-                              Text(board.myPlace.isEmpty
-                                   ? (board.myLat == 0 ? "还没定位" : String(format: "%.4f, %.4f", board.myLat, board.myLon))
-                                   : "「" + board.myPlace + "」")
-                                  .foregroundStyle(board.myPlace.isEmpty ? Color.secondary : Color.green)
-                                  .fontWeight(.semibold)
-                          }
-                          Text(board.authText)
-                              .font(.caption)
-                              .foregroundStyle(board.authText.contains("始终允许") ? Color.green : Color.orange)
-                          HStack(spacing: 8) {
-                              ForEach(["家", "公司", "站点"], id: \.self) { nm in
-                                  Button {
-                                      board.setPlace(nm)
-                                  } label: {
-                                      Text("设" + nm)
-                                          .font(.caption.weight(.semibold))
-                                          .padding(.vertical, 5)
-                                          .frame(maxWidth: .infinity)
-                                          .background(Color.orange.opacity(0.16))
-                                          .foregroundStyle(Color.orange)
-                                          .clipShape(RoundedRectangle(cornerRadius: 8))
-                                  }
-                                  .buttonStyle(.plain)
+                  ScrollView {
+                      VStack(spacing: 14) {
+                          heroCard
+                          placeRow
+                          if lines.isEmpty {
+                              emptyCard
+                          } else {
+                              ForEach(lines) { l in
+                                  lineCard(l)
                               }
                           }
-                          if !board.saveMsg.isEmpty {
-                              Text(board.saveMsg).font(.caption2).foregroundStyle(.secondary)
-                          }
-                      } header: {
-                          Text("我")
-                      } footer: {
-                          Text("进出这些地方 200 米内会自动报备一条，对方在「动态」里看到。位置每 60 秒写进仓库 share/ 目录，不用连手机。")
-                              .font(.footnote)
+                          devicesRow
+                          usageEntry
+                          footerNote
                       }
-
-                      ForEach(others) { d in
-                          Section {
-                              HStack {
-                                  Text(d.place.isEmpty
-                                       ? (d.hasCoord ? String(format: "%.4f, %.4f", d.lat, d.lon) : "还没定位")
-                                       : "在「" + d.place + "」")
-                                      .foregroundStyle(d.place.isEmpty ? Color.secondary : Color.green)
-                                      .fontWeight(.semibold)
-                                  Spacer()
-                                  Text(agoText(d.updated))
-                                      .font(.caption2)
-                                      .foregroundStyle(.secondary)
-                              }
-                              HStack {
-                                  Text("手机")
-                                  Spacer()
-                                  Text(d.using ? (d.currentApp.isEmpty ? "在用" : d.currentApp) : "没在用")
-                                      .foregroundStyle(d.using ? Color.orange : Color.secondary)
-                                      .font(.footnote)
-                              }
-                              if d.events.isEmpty {
-                                  Text("还没有报备").font(.footnote).foregroundStyle(.secondary)
-                              }
-                              ForEach(d.events.prefix(8)) { e in
-                                  HStack(alignment: .top) {
-                                      VStack(alignment: .leading, spacing: 1) {
-                                          Text(e.title).font(.footnote)
-                                          if !e.detail.isEmpty {
-                                              Text(e.detail).font(.caption2).foregroundStyle(.secondary)
-                                          }
-                                      }
-                                      Spacer()
-                                      Text(agoText(e.date)).font(.caption2).foregroundStyle(.secondary)
-                                  }
-                              }
-                          } header: {
-                              HStack {
-                                  Circle().fill(d.online ? Color.green : Color.gray).frame(width: 7, height: 7)
-                                  Text(d.name)
-                              }
-                          } footer: {
-                              Text("最后更新：" + agoText(d.updated))
-                                  .font(.footnote)
-                          }
-                      }
-
-                      if let m = mine, !m.events.isEmpty {
-                          Section {
-                              ForEach(m.events.prefix(10)) { e in
-                                  HStack(alignment: .top) {
-                                      VStack(alignment: .leading, spacing: 1) {
-                                          Text(e.title).font(.footnote)
-                                          if !e.detail.isEmpty {
-                                              Text(e.detail).font(.caption2).foregroundStyle(.secondary)
-                                          }
-                                      }
-                                      Spacer()
-                                      Text(agoText(e.date)).font(.caption2).foregroundStyle(.secondary)
-                                  }
-                              }
-                          } header: {
-                              Text("我最近的报备")
-                          }
-                      }
-
-                      Section {
-                          NavigationLink {
-                              UsageView()
-                          } label: {
-                              HStack(spacing: 12) {
-                                  Image(systemName: "iphone.gen3")
-                                      .font(.title3)
-                                      .foregroundStyle(Color.blue)
-                                  VStack(alignment: .leading, spacing: 2) {
-                                      Text("手机使用")
-                                      Text("安卓那边现在在用啥、用了多久")
-                                          .font(.caption2)
-                                          .foregroundStyle(Color.secondary)
-                                  }
-                                  Spacer()
-                              }
-                          }
-                      } header: {
-                          Text("看别人手机")
-                      } footer: {
-                          Text("安卓「滴答站长 · 本机」每 3 分钟把使用情况写到仓库 usage/ 里。")
-                              .font(.footnote)
-                      }
-
-                      if board.devices.isEmpty {
-                          Section {
-                              Text(board.loading ? "正在读…" : (board.error.isEmpty ? "还没有人共享位置" : board.error))
-                                  .font(.footnote).foregroundStyle(.secondary)
-                          }
-                      }
-
-                      Section {
-                          Button {
-                              board.push()
-                              board.refresh()
-                          } label: {
-                              Text("推送我的位置并刷新")
-                          }
-                      } footer: {
-                          Text("安卓「滴答站长 · 动态」里改的家 / 公司，和这里互通，都是仓库 share/ 里的同一个文件。")
-                              .font(.footnote)
-                      }
+                      .padding(.horizontal, 14)
+                      .padding(.top, 8)
+                      .padding(.bottom, 24)
                   }
-                  .navigationTitle("动态")
+                  .background(Color(red: 0.97, green: 0.97, blue: 0.96))
+                  .navigationTitle("Today")
                   .navigationBarTitleDisplayMode(.inline)
                   .task {
                       board.start()
@@ -2886,6 +2798,172 @@ jobs:
                           board.refresh()
                       }
                   }
+              }
+
+              private var heroCard: some View {
+                  VStack(alignment: .leading, spacing: 6) {
+                      Text("现在")
+                          .font(.caption.weight(.semibold))
+                          .foregroundStyle(didaInk.opacity(0.55))
+                      Text(board.myPlace.isEmpty ? "在外面跑" : "在「" + board.myPlace + "」")
+                          .font(.system(size: 30, weight: .black, design: .rounded))
+                          .foregroundStyle(didaInk)
+                      Text(board.authText)
+                          .font(.caption2)
+                          .foregroundStyle(didaInk.opacity(0.6))
+                      HStack(spacing: 8) {
+                          badge("位置每 60 秒写一次")
+                          badge(others.isEmpty ? "还没有别人" : "\(others.count) 台设备在同步")
+                      }
+                      .padding(.top, 4)
+                  }
+                  .padding(16)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(didaYellow)
+                  .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+              }
+
+              private func badge(_ t: String) -> some View {
+                  Text(t)
+                      .font(.system(size: 10, weight: .bold))
+                      .foregroundStyle(didaInk.opacity(0.75))
+                      .padding(.horizontal, 8)
+                      .padding(.vertical, 4)
+                      .background(Color.white.opacity(0.55), in: Capsule())
+              }
+
+              private var placeRow: some View {
+                  HStack(spacing: 8) {
+                      ForEach(["家", "公司", "站点"], id: \.self) { nm in
+                          Button {
+                              board.setPlace(nm)
+                          } label: {
+                              Text("设" + nm)
+                                  .font(.system(size: 12, weight: .bold))
+                                  .foregroundStyle(didaInk)
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 9)
+                                  .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                          }
+                          .buttonStyle(.plain)
+                      }
+                  }
+              }
+
+              private var emptyCard: some View {
+                  VStack(alignment: .leading, spacing: 6) {
+                      Text("还没有报备").font(.system(size: 15, weight: .bold))
+                      Text("点上面的「设家 / 设公司 / 设站点」，以后进出 200 米自动记一条。")
+                          .font(.caption)
+                          .foregroundStyle(.secondary)
+                  }
+                  .padding(14)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(didaCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+              }
+
+              private func lineCard(_ l: ShareLine) -> some View {
+                  HStack(alignment: .top, spacing: 11) {
+                      RoundedRectangle(cornerRadius: 12, style: .continuous)
+                          .fill(l.hot ? didaPurple.opacity(0.16) : Color(white: 0.93))
+                          .frame(width: 42, height: 42)
+                          .overlay(
+                              Image(systemName: l.hot ? "mappin.and.ellipse" : "iphone")
+                                  .font(.system(size: 16, weight: .bold))
+                                  .foregroundStyle(l.hot ? didaPurple : Color.gray)
+                          )
+                      VStack(alignment: .leading, spacing: 2) {
+                          Text(l.title)
+                              .font(.system(size: 14, weight: .semibold))
+                              .foregroundStyle(didaInk)
+                          Text(l.detail)
+                              .font(.caption2)
+                              .foregroundStyle(.secondary)
+                          Text(l.who)
+                              .font(.system(size: 9))
+                              .foregroundStyle(.tertiary)
+                      }
+                      Spacer(minLength: 4)
+                      Text(agoText(l.when))
+                          .font(.system(size: 10))
+                          .foregroundStyle(.secondary)
+                  }
+                  .padding(12)
+                  .background(didaCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+              }
+
+              private var devicesRow: some View {
+                  VStack(spacing: 0) {
+                      if others.isEmpty {
+                          HStack {
+                              Text("对方还没开始共享").font(.caption).foregroundStyle(.secondary)
+                              Spacer()
+                          }
+                          .padding(14)
+                      }
+                      ForEach(others) { d in
+                          HStack(spacing: 11) {
+                              Circle()
+                                  .fill(d.online ? Color.green : Color.gray.opacity(0.5))
+                                  .frame(width: 9, height: 9)
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text(d.name).font(.system(size: 13, weight: .semibold))
+                                  Text(d.place.isEmpty ? "位置未知" : "在「" + d.place + "」")
+                                      .font(.caption2)
+                                      .foregroundStyle(.secondary)
+                              }
+                              Spacer()
+                              Text(agoText(d.updated)).font(.system(size: 10)).foregroundStyle(.secondary)
+                          }
+                          .padding(.horizontal, 14)
+                          .padding(.vertical, 10)
+                          if d.id != others.last?.id {
+                              Divider().padding(.leading, 34)
+                          }
+                      }
+                  }
+                  .background(didaCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+              }
+
+              private var usageEntry: some View {
+                  NavigationLink {
+                      UsageView()
+                  } label: {
+                      HStack(spacing: 11) {
+                          RoundedRectangle(cornerRadius: 12, style: .continuous)
+                              .fill(Color(red: 0.35, green: 0.6, blue: 1).opacity(0.16))
+                              .frame(width: 42, height: 42)
+                              .overlay(
+                                  Image(systemName: "iphone.gen3")
+                                      .font(.system(size: 16, weight: .bold))
+                                      .foregroundStyle(Color(red: 0.2, green: 0.45, blue: 0.95))
+                              )
+                          VStack(alignment: .leading, spacing: 2) {
+                              Text("手机使用").font(.system(size: 14, weight: .semibold)).foregroundStyle(didaInk)
+                              Text("安卓那边现在在用啥、用了多久").font(.caption2).foregroundStyle(.secondary)
+                          }
+                          Spacer()
+                          Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                      }
+                      .padding(12)
+                      .background(didaCard, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                  }
+                  .buttonStyle(.plain)
+              }
+
+              private var footerNote: some View {
+                  Button {
+                      board.push()
+                      board.refresh()
+                  } label: {
+                      Text("同步一下")
+                          .font(.system(size: 13, weight: .bold))
+                          .foregroundStyle(didaInk)
+                          .frame(maxWidth: .infinity)
+                          .padding(.vertical, 12)
+                          .background(didaYellow, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                  }
+                  .buttonStyle(.plain)
               }
           }
           SWIFT_S
@@ -3211,7 +3289,7 @@ jobs:
                       SettingsTab()
                           .tabItem { Label("设置", systemImage: "gearshape.fill") }
                   }
-                  .tint(.orange)
+                  .tint(Color(red: 0.91, green: 0.64, blue: 0.05))
                   .onAppear {
                       sync.run(manager: manager, track: track)
                       if sync.autoOn && !loc.isRunning { loc.start() }
@@ -3263,8 +3341,8 @@ jobs:
               private var moneySection: some View {
                   Section {
                       HStack(spacing: 6) {
-                          Text("v9.6 · 选项卡版").font(.caption2.weight(.bold)).foregroundStyle(.orange)
-                          Text("账号登录 · 打开即连").font(.caption2).foregroundStyle(.secondary)
+                          Text("v9.7 · 卡片版").font(.caption2.weight(.bold)).foregroundStyle(didaInk.opacity(0.75))
+                          Text("账号登录 · 打开即连").font(.caption2).foregroundStyle(didaInk.opacity(0.55))
                           Spacer(minLength: 0)
                       }
                       VStack(alignment: .leading, spacing: 2) {
@@ -3272,9 +3350,9 @@ jobs:
                               .font(.footnote)
                               .foregroundStyle(.secondary)
                           Text("¥" + String(format: "%.2f", manager.earned))
-                              .font(.system(size: 44, weight: .heavy, design: .rounded))
+                              .font(.system(size: 44, weight: .black, design: .rounded))
                               .monospacedDigit()
-                              .foregroundStyle(isWorking ? Color.orange : Color.secondary)
+                              .foregroundStyle(didaInk)
                           Text("已入账 ¥" + String(format: "%.2f", manager.booked))
                               .font(.footnote)
                               .foregroundStyle(.secondary)
@@ -3284,6 +3362,7 @@ jobs:
                       }
                       .padding(.vertical, 6)
                   }
+                  .listRowBackground(didaYellow)
               }
 
               private var planSection: some View {
@@ -3620,7 +3699,7 @@ jobs:
                       HStack {
                           Text("App 版本")
                           Spacer()
-                          Text("v9.6").foregroundStyle(.secondary)
+                          Text("v9.7").foregroundStyle(.secondary)
                       }
                       Text("滴答到账 · 账号登录 · 位置共享 · 四个选项卡")
                           .font(.caption2)
