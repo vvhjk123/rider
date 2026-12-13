@@ -1618,11 +1618,8 @@ jobs:
                       Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                           listOf("家", "公司", "站点").forEach { nm ->
                               OutlinedButton(onClick = {
-                                  Settings.saveName(ctx, devName)
                                   Share.load(ctx)
-                                  val r = Share.putPlace(ctx, nm)
-                                  Usage.lastMsg = Usage.lastMsg
-                                  placeMsg = r
+                                  placeMsg = Share.putPlace(ctx, nm)
                               }, modifier = Modifier.weight(1f)) {
                                   Text("设" + nm, color = Color.White, fontSize = 11.sp)
                               }
