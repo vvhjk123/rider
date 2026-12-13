@@ -2298,6 +2298,542 @@ jobs:
               }
           }
           SWIFT_R
+          mkdir -p $(dirname App/Share.swift)
+          cat > App/Share.swift <<'SWIFT_S'
+          //
+          //  Share.swift
+          //  位置共享 + 自动报备。
+          //  每台设备往仓库 share/<设备名>.json 写自己的位置和"发生的事"，
+          //  另一头读 share/ 目录，合并成一条时间线：谁在哪、刚去了哪、手机在用什么。
+          //
+
+          import Foundation
+          import Combine
+          import CoreLocation
+          import UIKit
+
+          struct ShareEvent: Identifiable, Codable {
+              var t: Int64
+              var title: String
+              var detail: String
+              var id: String { "\(t)-\(title)" }
+              var date: Date { Date(timeIntervalSince1970: Double(t) / 1000.0) }
+          }
+
+          struct ShareDevice: Identifiable, Codable {
+              var name: String
+              var role: String
+              var lat: Double
+              var lon: Double
+              var place: String
+              var updatedAt: Int64
+              var using: Bool
+              var currentApp: String
+              var events: [ShareEvent]
+
+              var id: String { name }
+              var updated: Date { Date(timeIntervalSince1970: Double(updatedAt) / 1000.0) }
+              var online: Bool { Date().timeIntervalSince(updated) < 300 }
+              var hasCoord: Bool { lat != 0 || lon != 0 }
+          }
+
+          final class ShareBoard: NSObject, ObservableObject, CLLocationManagerDelegate {
+
+              static let shared = ShareBoard()
+              static let folder = "share"
+
+              @Published var devices: [ShareDevice] = []
+              @Published var loading = false
+              @Published var error = ""
+              @Published var myPlace = ""
+              @Published var myLat: Double = 0
+              @Published var myLon: Double = 0
+              @Published var authText = "定位还没授权"
+              @Published var saveMsg = ""
+              @Published var myEvents: [ShareEvent] = []
+
+              private let lm = CLLocationManager()
+              private var events: [ShareEvent] = []
+              private var lastPlace = ""
+              private var lastPush = Date(timeIntervalSince1970: 0)
+              private var timer: DispatchSourceTimer?
+              private var started = false
+
+              private var repo: String { SyncRemote.shared.repo.trimmingCharacters(in: .whitespacesAndNewlines) }
+              private var token: String { SyncRemote.shared.token }
+              private var myName: String { SyncRemote.shared.safeName }
+
+              private var headers: [String: String] {
+                  var h = ["Accept": "application/vnd.github+json",
+                           "X-GitHub-Api-Version": "2022-11-28"]
+                  if !token.isEmpty { h["Authorization"] = "Bearer \(token)" }
+                  return h
+              }
+
+              // MARK: - 地点（家和公司）
+
+              var savedPlaces: [String: String] {
+                  (UserDefaults.standard.dictionary(forKey: "share.places") as? [String: String]) ?? [:]
+              }
+
+              var knownPlaceNames: [String] {
+                  let keys = savedPlaces.keys.sorted()
+                  return keys.isEmpty ? ["家", "公司", "站点"] : keys
+              }
+
+              func coordinate(of name: String) -> CLLocationCoordinate2D? {
+                  guard let v = savedPlaces[name] else { return nil }
+                  let p = v.split(separator: ",")
+                  guard p.count == 2, let a = Double(p[0]), let b = Double(p[1]) else { return nil }
+                  return CLLocationCoordinate2D(latitude: a, longitude: b)
+              }
+
+              /// 把当前位置记成「家 / 公司 / 站点」
+              func setPlace(_ name: String) {
+                  if myLat == 0 && myLon == 0 {
+                      saveMsg = "还没定位到，等一下再点"
+                      return
+                  }
+                  var d = savedPlaces
+                  d[name] = String(format: "%.6f,%.6f", myLat, myLon)
+                  UserDefaults.standard.set(d, forKey: "share.places")
+                  saveMsg = "已把现在的位置记成「" + name + "」"
+                  checkFence()
+                  push()
+              }
+
+              func removePlace(_ name: String) {
+                  var d = savedPlaces
+                  d.removeValue(forKey: name)
+                  UserDefaults.standard.set(d, forKey: "share.places")
+                  saveMsg = "删掉了「" + name + "」"
+              }
+
+              // MARK: - 定位
+
+              func start() {
+                  if started { return }
+                  started = true
+                  loadEvents()
+                  lm.delegate = self
+                  lm.desiredAccuracy = kCLLocationAccuracyHundredMeters
+                  lm.distanceFilter = 30
+                  lm.pausesLocationUpdatesAutomatically = false
+                  lm.allowsBackgroundLocationUpdates = true
+                  updateAuthText()
+                  if lm.authorizationStatus == .notDetermined {
+                      lm.requestAlwaysAuthorization()
+                  } else if lm.authorizationStatus == .authorizedWhenInUse {
+                      lm.requestAlwaysAuthorization()
+                  }
+                  lm.startUpdatingLocation()
+                  // 每 60 秒把位置推一次
+                  let t = DispatchSource.makeTimerSource(queue: .main)
+                  t.schedule(deadline: .now() + 5, repeating: 60, leeway: .seconds(2))
+                  t.setEventHandler { [weak self] in self?.tick() }
+                  t.resume()
+                  timer = t
+              }
+
+              private func updateAuthText() {
+                  switch lm.authorizationStatus {
+                  case .authorizedAlways: authText = "定位：始终允许（后台也在记）"
+                  case .authorizedWhenInUse: authText = "定位：仅使用期间 · 锁屏会停，建议改成「始终」"
+                  case .denied, .restricted: authText = "定位被关了，去 设置 → 滴答到账 → 位置 选「始终」"
+                  default: authText = "定位还没授权"
+                  }
+              }
+
+              func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+                  updateAuthText()
+                  if manager.authorizationStatus == .authorizedAlways || manager.authorizationStatus == .authorizedWhenInUse {
+                      manager.startUpdatingLocation()
+                  }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+                  guard let loc = locations.last else { return }
+                  let lat = loc.coordinate.latitude
+                  let lon = loc.coordinate.longitude
+                  DispatchQueue.main.async {
+                      self.myLat = lat
+                      self.myLon = lon
+                      self.checkFence()
+                  }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+                  DispatchQueue.main.async {
+                      if self.authText.hasPrefix("定位：") == false {
+                          self.authText = "定位出错：" + error.localizedDescription
+                      }
+                  }
+              }
+
+              // MARK: - 围栏：进/出 家、公司、站点
+
+              private func checkFence() {
+                  var hit = ""
+                  let me = CLLocation(latitude: myLat, longitude: myLon)
+                  for (name, _) in savedPlaces {
+                      guard let c = coordinate(of: name) else { continue }
+                      let d = me.distance(from: CLLocation(latitude: c.latitude, longitude: c.longitude))
+                      if d < 200 { hit = name; break }
+                  }
+                  myPlace = hit
+                  if hit != lastPlace {
+                      if hit.isEmpty && !lastPlace.isEmpty {
+                          addEvent("离开" + lastPlace, "现在在外面")
+                      } else if !hit.isEmpty && lastPlace.isEmpty {
+                          addEvent("到了" + hit, "自动报备")
+                      } else if !hit.isEmpty && !lastPlace.isEmpty {
+                          addEvent("从" + lastPlace + "到" + hit, "自动报备")
+                      }
+                      lastPlace = hit
+                  }
+              }
+
+              func addEvent(_ title: String, _ detail: String) {
+                  let e = ShareEvent(t: Int64(Date().timeIntervalSince1970 * 1000), title: title, detail: detail)
+                  events.insert(e, at: 0)
+                  if events.count > 60 { events = Array(events.prefix(60)) }
+                  saveEvents()
+                  DispatchQueue.main.async { self.myEvents = self.events }
+              }
+
+              private func saveEvents() {
+                  if let d = try? JSONEncoder().encode(events) {
+                      UserDefaults.standard.set(d, forKey: "share.events")
+                  }
+              }
+
+              private func loadEvents() {
+                  if let d = UserDefaults.standard.data(forKey: "share.events"),
+                     let e = try? JSONDecoder().decode([ShareEvent].self, from: d) {
+                      events = e
+                  }
+                  myEvents = events
+              }
+
+              // MARK: - 推送自己的 share 文件
+
+              private func tick() {
+                  if Date().timeIntervalSince(lastPush) >= 55 { push() }
+              }
+
+              func push() {
+                  guard !token.isEmpty else { saveMsg = "要先去设置里填 token 才能共享位置"; return }
+                  let name = myName
+                  let path = "share/" + name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!
+                  guard let url = URL(string: "https://api.github.com/repos/\(repo)/contents/\(path)") else { return }
+
+                  var body: [String: Any] = [:]
+                  body["name"] = name
+                  body["role"] = "iphone"
+                  body["lat"] = myLat
+                  body["lon"] = myLon
+                  body["place"] = myPlace
+                  body["updatedAt"] = Int(Date().timeIntervalSince1970 * 1000)
+                  body["using"] = false
+                  body["currentApp"] = ""
+                  body["events"] = events.prefix(40).map {
+                      ["t": $0.t, "title": $0.title, "detail": $0.detail]
+                  }
+                  guard let json = try? JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted]) else { return }
+
+                  Task {
+                      do {
+                          let sha = try await self.currentSha(url: url)
+                          var payload: [String: Any] = [
+                              "message": "share \(name) \(Int(Date().timeIntervalSince1970))",
+                              "content": json.base64EncodedString()
+                          ]
+                          if let sha = sha { payload["sha"] = sha }
+                          var req = URLRequest(url: url)
+                          req.httpMethod = "PUT"
+                          req.timeoutInterval = 20
+                          for (k, v) in self.headers { req.setValue(v, forHTTPHeaderField: k) }
+                          req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+                          let (_, resp) = try await URLSession.shared.data(for: req)
+                          let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                          await MainActor.run {
+                              if (200...299).contains(code) {
+                                  self.lastPush = Date()
+                                  if self.saveMsg.hasPrefix("位置") { self.saveMsg = "" }
+                              } else if code == 404 {
+                                  self.saveMsg = "仓库里没有 share/ 目录（在 GitHub 上建一个空目录，放个 .gitkeep 就行）"
+                              } else {
+                                  self.saveMsg = "位置推送失败：" + SyncRemote.human(NSError(domain: "gh", code: code))
+                              }
+                          }
+                      } catch {
+                          await MainActor.run {
+                              self.saveMsg = "位置推送失败：" + SyncRemote.human(error)
+                          }
+                      }
+                  }
+              }
+
+              private func currentSha(url: URL) async throws -> String? {
+                  var req = URLRequest(url: url)
+                  req.timeoutInterval = 20
+                  for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                  let (data, resp) = try await URLSession.shared.data(for: req)
+                  guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                        let sha = obj["sha"] as? String else { return nil }
+                  return sha
+              }
+
+              // MARK: - 读别人的 share
+
+              func refresh() {
+                  if loading { return }
+                  loading = true
+                  Task {
+                      do {
+                          let files = try await fileList()
+                          var out: [ShareDevice] = []
+                          for f in files.prefix(30) {
+                              if let d = try? await readOne(f) { out.append(d) }
+                          }
+                          out.sort { $0.updatedAt > $1.updatedAt }
+                          await MainActor.run {
+                              self.devices = out
+                              self.error = out.isEmpty ? "share/ 里还没有数据（另一台设备要先定位、并填 token 推送一次）" : ""
+                              self.loading = false
+                          }
+                      } catch {
+                          await MainActor.run {
+                              self.error = "读不到：" + error.localizedDescription
+                              self.loading = false
+                          }
+                      }
+                  }
+              }
+
+              private func fileList() async throws -> [String] {
+                  // 1) GitHub API
+                  if let url = URL(string: "https://api.github.com/repos/\(repo)/contents/\(Self.folder)") {
+                      var req = URLRequest(url: url)
+                      req.timeoutInterval = 15
+                      for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                      if let (data, resp) = try? await URLSession.shared.data(for: req) {
+                          let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                          if code == 404 { return [] }
+                          if code == 200, let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+                              return arr.compactMap { o -> String? in
+                                  guard let n = o["name"] as? String, n.hasSuffix(".json") else { return nil }
+                                  return n
+                              }
+                          }
+                      }
+                  }
+                  // 2) jsDelivr 的目录接口（国内能通）
+                  if let url = URL(string: "https://data.jsdelivr.com/v1/packages/gh/\(repo)@main?structure=flat") {
+                      var req = URLRequest(url: url)
+                      req.timeoutInterval = 15
+                      if let (data, resp) = try? await URLSession.shared.data(for: req),
+                         (resp as? HTTPURLResponse)?.statusCode == 200,
+                         let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                         let files = obj["files"] as? [[String: Any]] {
+                          return files.compactMap { f -> String? in
+                              guard let n = f["name"] as? String else { return nil }
+                              guard n.hasPrefix("/" + Self.folder + "/") else { return nil }
+                              let short = String(n.dropFirst(Self.folder.count + 2))
+                              return short.hasSuffix(".json") ? short : nil
+                          }
+                      }
+                  }
+                  throw NSError(domain: "share", code: 1,
+                                userInfo: [NSLocalizedDescriptionKey: "目录列不出来（网络或 token）"])
+              }
+
+              private func readOne(_ file: String) async throws -> ShareDevice {
+                  var raw: Data? = nil
+                  let candidates = [
+                      "https://raw.githubusercontent.com/\(repo)/main/\(Self.folder)/\(file)",
+                      "https://cdn.jsdelivr.net/gh/\(repo)@main/\(Self.folder)/\(file)"
+                  ]
+                  for c in candidates {
+                      guard let u = URL(string: c) else { continue }
+                      var req = URLRequest(url: u)
+                      req.timeoutInterval = 12
+                      if let (d, r) = try? await URLSession.shared.data(for: req),
+                         (r as? HTTPURLResponse)?.statusCode == 200,
+                         !d.isEmpty {
+                          raw = d
+                          break
+                      }
+                  }
+                  if raw == nil {
+                      let url = URL(string: "https://api.github.com/repos/\(repo)/contents/\(Self.folder)/\(file)")!
+                      var req = URLRequest(url: url)
+                      req.timeoutInterval = 15
+                      for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                      let (d, resp) = try await URLSession.shared.data(for: req)
+                      guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                            let obj = try JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+                          throw NSError(domain: "share", code: 2, userInfo: [NSLocalizedDescriptionKey: "单文件读不到"])
+                      }
+                      let b64 = (obj["content"] as? String ?? "").replacingOccurrences(of: "\n", with: "")
+                      raw = Data(base64Encoded: b64)
+                  }
+                  guard let data = raw else { throw NSError(domain: "share", code: 3, userInfo: nil) }
+                  var dev = try JSONDecoder().decode(ShareDevice.self, from: data)
+                  if dev.name.isEmpty { dev.name = file.replacingOccurrences(of: ".json", with: "") }
+                  dev.events.sort { $0.t > $1.t }
+                  return dev
+              }
+          }
+          struct ShareView: View {
+              @ObservedObject private var board = ShareBoard.shared
+
+              private var others: [ShareDevice] {
+                  board.devices.filter { $0.name != SyncRemote.shared.safeName }
+              }
+              private var mine: ShareDevice? {
+                  board.devices.first { $0.name == SyncRemote.shared.safeName }
+              }
+
+              var body: some View {
+                  List {
+                      Section {
+                          HStack {
+                              Text("我在")
+                              Spacer()
+                              Text(board.myPlace.isEmpty
+                                   ? (board.myLat == 0 ? "还没定位" : String(format: "%.4f, %.4f", board.myLat, board.myLon))
+                                   : "「" + board.myPlace + "」")
+                                  .foregroundStyle(board.myPlace.isEmpty ? Color.secondary : Color.green)
+                                  .fontWeight(.semibold)
+                          }
+                          Text(board.authText)
+                              .font(.caption)
+                              .foregroundStyle(board.authText.contains("始终允许") ? Color.green : Color.orange)
+                          HStack(spacing: 8) {
+                              ForEach(["家", "公司", "站点"], id: \.self) { nm in
+                                  Button {
+                                      board.setPlace(nm)
+                                  } label: {
+                                      Text("设" + nm)
+                                          .font(.caption.weight(.semibold))
+                                          .padding(.vertical, 5)
+                                          .frame(maxWidth: .infinity)
+                                          .background(Color.orange.opacity(0.16))
+                                          .foregroundStyle(Color.orange)
+                                          .clipShape(RoundedRectangle(cornerRadius: 8))
+                                  }
+                                  .buttonStyle(.plain)
+                              }
+                          }
+                          if !board.saveMsg.isEmpty {
+                              Text(board.saveMsg).font(.caption2).foregroundStyle(.secondary)
+                          }
+                      } header: {
+                          Text("我")
+                      } footer: {
+                          Text("进出这些地方 200 米内会自动报备一条，对方在「动态」里看到。位置每 60 秒写进仓库 share/ 目录，不用连手机。")
+                              .font(.footnote)
+                      }
+
+                      ForEach(others) { d in
+                          Section {
+                              HStack {
+                                  Text(d.place.isEmpty
+                                       ? (d.hasCoord ? String(format: "%.4f, %.4f", d.lat, d.lon) : "还没定位")
+                                       : "在「" + d.place + "」")
+                                      .foregroundStyle(d.place.isEmpty ? Color.secondary : Color.green)
+                                      .fontWeight(.semibold)
+                                  Spacer()
+                                  Text(agoText(d.updated))
+                                      .font(.caption2)
+                                      .foregroundStyle(.secondary)
+                              }
+                              HStack {
+                                  Text("手机")
+                                  Spacer()
+                                  Text(d.using ? (d.currentApp.isEmpty ? "在用" : d.currentApp) : "没在用")
+                                      .foregroundStyle(d.using ? Color.orange : Color.secondary)
+                                      .font(.footnote)
+                              }
+                              if d.events.isEmpty {
+                                  Text("还没有报备").font(.footnote).foregroundStyle(.secondary)
+                              }
+                              ForEach(d.events.prefix(8)) { e in
+                                  HStack(alignment: .top) {
+                                      VStack(alignment: .leading, spacing: 1) {
+                                          Text(e.title).font(.footnote)
+                                          if !e.detail.isEmpty {
+                                              Text(e.detail).font(.caption2).foregroundStyle(.secondary)
+                                          }
+                                      }
+                                      Spacer()
+                                      Text(agoText(e.date)).font(.caption2).foregroundStyle(.secondary)
+                                  }
+                              }
+                          } header: {
+                              HStack {
+                                  Circle().fill(d.online ? Color.green : Color.gray).frame(width: 7, height: 7)
+                                  Text(d.name)
+                              }
+                          } footer: {
+                              Text("最后更新：" + agoText(d.updated))
+                                  .font(.footnote)
+                          }
+                      }
+
+                      if let m = mine, !m.events.isEmpty {
+                          Section {
+                              ForEach(m.events.prefix(10)) { e in
+                                  HStack(alignment: .top) {
+                                      VStack(alignment: .leading, spacing: 1) {
+                                          Text(e.title).font(.footnote)
+                                          if !e.detail.isEmpty {
+                                              Text(e.detail).font(.caption2).foregroundStyle(.secondary)
+                                          }
+                                      }
+                                      Spacer()
+                                      Text(agoText(e.date)).font(.caption2).foregroundStyle(.secondary)
+                                  }
+                              }
+                          } header: {
+                              Text("我最近的报备")
+                          }
+                      }
+
+                      if board.devices.isEmpty {
+                          Section {
+                              Text(board.loading ? "正在读…" : (board.error.isEmpty ? "还没有人共享位置" : board.error))
+                                  .font(.footnote).foregroundStyle(.secondary)
+                          }
+                      }
+
+                      Section {
+                          Button {
+                              board.push()
+                              board.refresh()
+                          } label: {
+                              Text("推送我的位置并刷新")
+                          }
+                      } footer: {
+                          Text("安卓「滴答站长 · 动态」里改的家 / 公司，和这里互通，都是仓库 share/ 里的同一个文件。")
+                              .font(.footnote)
+                      }
+                  }
+                  .navigationTitle("动态")
+                  .navigationBarTitleDisplayMode(.inline)
+                  .task {
+                      board.start()
+                      board.refresh()
+                      while !Task.isCancelled {
+                          try? await Task.sleep(nanoseconds: 15_000_000_000)
+                          board.refresh()
+                      }
+                  }
+              }
+          }
+          SWIFT_S
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -2331,7 +2867,7 @@ jobs:
                       Form {
                           Section {
                               HStack {
-                                  Text("v9.2 · 打开即连 · 手机使用").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("v9.3 · 打开即连 · 位置共享").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                                   Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
                                   Spacer(minLength: 0)
                               }
@@ -2470,6 +3006,30 @@ jobs:
                               Text("跑单轨迹")
                           } footer: {
                               Text("点上班后会自动记，锁屏、装兜里也在记。只存在这台手机上，不上传；每天零点自动清空重记。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              NavigationLink {
+                                  ShareView()
+                              } label: {
+                                  HStack(spacing: 12) {
+                                      Image(systemName: "location.circle.fill")
+                                          .font(.title3)
+                                          .foregroundStyle(.green)
+                                      VStack(alignment: .leading, spacing: 2) {
+                                          Text("动态")
+                                          Text("谁在哪、到没到家、手机在用什么")
+                                              .font(.caption2)
+                                              .foregroundStyle(.secondary)
+                                      }
+                                      Spacer()
+                                  }
+                              }
+                          } header: {
+                              Text("位置共享")
+                          } footer: {
+                              Text("每台设备把自己的位置和报备写进仓库 share/，这里合并成一条时间线。不做任何第三方服务器。")
                                   .font(.footnote)
                           }
 
@@ -2810,6 +3370,10 @@ jobs:
               var body: some Scene {
                   WindowGroup {
                       ContentView()
+                          .onAppear {
+                              // 一启动就把自己的位置挂上去，之后每 60 秒推一次仓库
+                              ShareBoard.shared.start()
+                          }
                   }
               }
           }
