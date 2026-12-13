@@ -2833,6 +2833,30 @@ jobs:
                           }
                       }
 
+                      Section {
+                          NavigationLink {
+                              UsageView()
+                          } label: {
+                              HStack(spacing: 12) {
+                                  Image(systemName: "iphone.gen3")
+                                      .font(.title3)
+                                      .foregroundStyle(Color.blue)
+                                  VStack(alignment: .leading, spacing: 2) {
+                                      Text("手机使用")
+                                      Text("安卓那边现在在用啥、用了多久")
+                                          .font(.caption2)
+                                          .foregroundStyle(Color.secondary)
+                                  }
+                                  Spacer()
+                              }
+                          }
+                      } header: {
+                          Text("看别人手机")
+                      } footer: {
+                          Text("安卓「滴答站长 · 本机」每 3 分钟把使用情况写到仓库 usage/ 里。")
+                              .font(.footnote)
+                      }
+
                       if board.devices.isEmpty {
                           Section {
                               Text(board.loading ? "正在读…" : (board.error.isEmpty ? "还没有人共享位置" : board.error))
@@ -3160,7 +3184,7 @@ jobs:
           cat > App/ContentView.swift <<'SWIFT_E'
           //
           //  ContentView.swift
-          //  控制面板：设定单价 → 上班 → 接到单就在灵动岛/这里点一下，金额实时累计
+          //  底部四个选项卡：跑单 / 轨迹 / 动态 / 设置
           //
 
           import SwiftUI
@@ -3169,459 +3193,238 @@ jobs:
           struct ContentView: View {
 
               @StateObject private var manager = LiveActivityManager.shared
-
-              @AppStorage("basePrice")     private var basePrice: Double = 2.5
-              @AppStorage("ordersPerHour")  private var ordersPerHour: Double = 6
-              @AppStorage("targetIncome")   private var targetIncome: Double = 180
-              @AppStorage("deepKeepAlive")  private var deepKeepAlive: Bool = true
-              @Environment(\.scenePhase) private var scenePhase
               @StateObject private var loc = LocationKeeper.shared
               @StateObject private var track = TrackStore.shared
-              @StateObject private var plan = PlanStore.shared
               @StateObject private var cfg = ConfigCenter.shared
               @StateObject private var sync = SyncRemote.shared
-              @State private var scanning = false
+              @AppStorage("deepKeepAlive") private var deepKeepAlive: Bool = true
+              @Environment(\.scenePhase) private var scenePhase
+
+              var body: some View {
+                  TabView {
+                      WorkTab()
+                          .tabItem { Label("跑单", systemImage: "bolt.fill") }
+                      TrackTab()
+                          .tabItem { Label("轨迹", systemImage: "map.fill") }
+                      FeedTab()
+                          .tabItem { Label("动态", systemImage: "location.fill") }
+                      SettingsTab()
+                          .tabItem { Label("设置", systemImage: "gearshape.fill") }
+                  }
+                  .tint(.orange)
+                  .onAppear {
+                      sync.run(manager: manager, track: track)
+                      if sync.autoOn && !loc.isRunning { loc.start() }
+                      cfg.sync()
+                      manager.refreshNow()
+                      if deepKeepAlive && !loc.isRunning { loc.start() }
+                  }
+                  .onChange(of: scenePhase) { phase in
+                      if phase == .active {
+                          manager.refreshNow()
+                          sync.run(manager: manager, track: track)
+                          if sync.autoOn && !loc.isRunning { loc.start() }
+                      }
+                  }
+                  .onChange(of: sync.autoOn) { _ in
+                      sync.run(manager: manager, track: track)
+                      if sync.autoOn && !loc.isRunning { loc.start() }
+                  }
+              }
+          }
+
+          // MARK: - 跑单
+
+          struct WorkTab: View {
+              @StateObject private var manager = LiveActivityManager.shared
+              @StateObject private var plan = PlanStore.shared
+              @AppStorage("basePrice") private var basePrice: Double = 2.5
+              @AppStorage("ordersPerHour") private var ordersPerHour: Double = 6
+              @AppStorage("targetIncome") private var targetIncome: Double = 180
 
               private var isWorking: Bool { manager.isRunning }
 
               var body: some View {
                   NavigationStack {
                       Form {
-                          Section {
-                              HStack {
-                                  Text("v9.4 · 账号登录 · 打开即连").font(.caption2.weight(.bold)).foregroundStyle(.orange)
-                                  Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
-                                  Spacer(minLength: 0)
-                              }
-                              VStack(alignment: .leading, spacing: 2) {
-                                  Text(isWorking ? "预计收入" : "还没上班")
-                                      .font(.footnote)
-                                      .foregroundStyle(.secondary)
-                                  Text("¥" + String(format: "%.2f", manager.earned))
-                                      .font(.system(size: 44, weight: .heavy, design: .rounded))
-                                      .monospacedDigit()
-                                      .foregroundStyle(isWorking ? .orange : .secondary)
-                                  Text("已入账 ¥" + String(format: "%.2f", manager.booked)
-                                       + " · 本次 \(manager.sessionOrders) 单 · 今日 \(manager.orders) 单")
-                                      .font(.footnote)
-                                      .foregroundStyle(.secondary)
-                              }
-                              .padding(.vertical, 6)
-                          }
-
-                          Section {
-                              NavigationLink {
-                                  PlanView()
-                              } label: {
-                                  HStack(spacing: 12) {
-                                      Image(systemName: "chart.pie.fill")
-                                          .font(.title3)
-                                          .foregroundStyle(.orange)
-                                      VStack(alignment: .leading, spacing: 2) {
-                                          Text("开销计划")
-                                              .font(.headline)
-                                          Text("每月固定 ¥" + String(format: "%.0f", plan.monthlyBills)
-                                               + " · 可支配池 ¥" + String(format: "%.1f", plan.pool))
-                                              .font(.caption)
-                                              .foregroundStyle(.secondary)
-                                      }
-                                      Spacer(minLength: 0)
-                                      Text("去看看")
-                                          .font(.caption)
-                                          .foregroundStyle(.orange)
-                                      Image(systemName: "chevron.right")
-                                          .font(.caption)
-                                          .foregroundStyle(.tertiary)
-                                  }
-                              }
-                          } footer: {
-                              Text(isWorking
-                                   ? "今天的钱怎么分、心愿还差几天，点进去看。"
-                                   : "先把每月开销和想买的东西写进去，跑起来它就自动帮你排。")
-                                  .font(.footnote)
-                          }
-
-                          Section {
-                              Button {
-                                  manager.recordOrder()
-                              } label: {
-                                  HStack {
-                                      Image(systemName: "plus.circle.fill")
-                                      Text("接到一单")
-                                          .font(.headline)
-                                      Spacer()
-                                      Text("+¥" + String(format: "%.2f", manager.unitPrice()))
-                                          .font(.headline)
-                                          .monospacedDigit()
-                                  }
-                                  .frame(maxWidth: .infinity)
-                                  .padding(.vertical, 10)
-                                  .foregroundStyle(.white)
-                              }
-                              .listRowBackground(isWorking ? Color.orange : Color.gray.opacity(0.35))
-                              .disabled(!isWorking)
-
-                              Button(role: .destructive) {
-                                  manager.undoOrder()
-                              } label: {
-                                  Text("点错了 · 撤销一单")
-                                      .frame(maxWidth: .infinity)
-                              }
-                              .disabled(!isWorking || manager.orders == 0)
-                          } header: {
-                              Text("记单")
-                          } footer: {
-                              Text(isWorking
-                                   ? "点一次入账 \(String(format: "%.2f", manager.unitPrice())) 元，进「已入账」；上面的预计收入按效率自己在涨，两个数分开算。锁屏和灵动岛也能直接点，不用解锁。"
-                                   : "先点下面的上班，灵动岛出现后就能记单了。")
-                                  .font(.footnote)
-                          }
-
-                          Section {
-                              NavigationLink {
-                                  RoutePage()
-                              } label: {
-                                  ZStack(alignment: .bottomTrailing) {
-                                      RouteMapView(points: track.points, stops: track.stops, interactive: false)
-                                          .frame(height: 170)
-                                          .clipShape(RoundedRectangle(cornerRadius: 12))
-                                      Text("看完整轨迹 ›")
-                                          .font(.caption2.weight(.bold))
-                                          .foregroundStyle(.white)
-                                          .padding(.horizontal, 9)
-                                          .padding(.vertical, 5)
-                                          .background(.black.opacity(0.55), in: Capsule())
-                                          .padding(8)
-                                  }
-                              }
-                              .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-
-                              NavigationLink {
-                                  RoutePage()
-                              } label: {
-                                  HStack {
-                                      Text("今日里程")
-                                      Spacer()
-                                      Text(track.kmText + " 公里")
-                                          .monospacedDigit()
-                                          .foregroundStyle(.orange)
-                                  }
-                              }
-                              NavigationLink {
-                                  RoutePage()
-                              } label: {
-                                  HStack {
-                                      Text("停留")
-                                      Spacer()
-                                      Text(track.stops.isEmpty ? "还没停过" : track.stopCountText)
-                                          .monospacedDigit()
-                                          .foregroundStyle(track.stops.isEmpty ? Color.secondary : Color.blue)
-                                  }
-                              }
-                              Button(role: .destructive) {
-                                  track.clear()
-                              } label: {
-                                  Text("清空今天的轨迹")
-                              }
-                              .disabled(track.points.isEmpty)
-                          } header: {
-                              Text("跑单轨迹")
-                          } footer: {
-                              Text("点上班后会自动记，锁屏、装兜里也在记。只存在这台手机上，不上传；每天零点自动清空重记。")
-                                  .font(.footnote)
-                          }
-
-                          ShareEntry()
-
-                          Section {
-                              NavigationLink {
-                                  UsageView()
-                              } label: {
-                                  HStack(spacing: 12) {
-                                      Image(systemName: "iphone.gen3")
-                                          .font(.title3)
-                                          .foregroundStyle(.blue)
-                                      VStack(alignment: .leading, spacing: 2) {
-                                          Text("手机使用")
-                                          Text("安卓那边现在在用啥、用了多久")
-                                              .font(.caption2)
-                                              .foregroundStyle(.secondary)
-                                      }
-                                      Spacer()
-                                  }
-                              }
-                          } header: {
-                              Text("看别人手机")
-                          } footer: {
-                              Text("安卓「滴答站长 · 本机」每 3 分钟把使用情况写到仓库 usage/ 里，这里直接读，不用连手机。")
-                                  .font(.footnote)
-                          }
-
-                          Section {
-                              Toggle(isOn: $deepKeepAlive) {
-                                  VStack(alignment: .leading, spacing: 2) {
-                                      Text("深度保活（定位常驻）")
-                                      Text(loc.statusText)
-                                          .font(.caption)
-                                          .foregroundStyle(.secondary)
-                                  }
-                              }
-                              .onChange(of: deepKeepAlive) { on in
-                                  if on { loc.start() } else { loc.stop() }
-                              }
-
-                              if loc.needAlwaysHint {
-                                  Button {
-                                      openAppSettings()
-                                  } label: {
-                                      HStack {
-                                          Image(systemName: "exclamationmark.triangle.fill")
-                                          Text("定位还没设成「始终」→ 去设置")
-                                              .font(.subheadline.weight(.semibold))
-                                          Spacer()
-                                          Image(systemName: "chevron.right")
-                                              .font(.caption)
-                                      }
-                                      .foregroundStyle(.red)
-                                  }
-                              }
-                          } header: {
-                              Text("后台")
-                          } footer: {
-                              Text("灵动岛的钱只有 App 在后台活着时才会涨。这里两条命：定位常驻 + 静音音频。定位必须在设置里选「始终」，只选“使用 App 时允许”一锁屏就停。")
-                                  .font(.footnote)
-                          }
-
-                          Section {
-                              Button {
-                                  cfg.sync()
-                              } label: {
-                                  HStack {
-                                      if cfg.syncing {
-                                          ProgressView().padding(.trailing, 2)
-                                      }
-                                      Text(cfg.syncing ? "正在同步…" : "同步云端配置")
-                                      Spacer()
-                                      Text(cfg.remoteVersion.isEmpty ? "未取到版本" : "云端 v" + cfg.remoteVersion)
-                                          .font(.caption)
-                                          .foregroundStyle(.secondary)
-                                  }
-                              }
-                              if !cfg.note.isEmpty {
-                                  Text(cfg.note)
-                                      .font(.footnote)
-                                      .foregroundStyle(.secondary)
-                              }
-                              HStack {
-                                  Text("状态")
-                                  Spacer()
-                                  Text(cfg.lastError ?? cfg.syncText)
-                                      .font(.caption)
-                                      .foregroundStyle(cfg.lastError == nil ? Color.secondary : Color.red)
-                              }
-                          } header: {
-                              Text("云端配置")
-                          } footer: {
-                              Text("起步价、每小时单量、目标收入、各时段倍率都存在 GitHub 上的一份 json 里。改数字不用重装 App，点一下同步就生效。")
-                                  .font(.footnote)
-                          }
-
-                          AccountCard()
-
-                          Section {
-                              Button {
-                                  scanning = true
-                              } label: {
-                                  HStack {
-                                      Text("扫站长的绑定码（不用手打）")
-                                      Spacer()
-                                      Image(systemName: "qrcode.viewfinder")
-                                  }
-                              }
-                              TextField("我的名字（站长按这个认人）", text: $sync.riderName)
-                              TextField("或手动填 token（一般不用管）", text: $sync.token)
-                                  .textInputAutocapitalization(.never)
-                                  .autocorrectionDisabled()
-                              TextField("仓库 owner/repo", text: $sync.repo)
-                                  .textInputAutocapitalization(.never)
-                                  .autocorrectionDisabled()
-                              Toggle("实时上报（每 10 秒自动推一次）", isOn: $sync.autoOn)
-                              Button {
-                                  sync.upload(manager: manager, track: track)
-                              } label: {
-                                  HStack {
-                                      Text("立刻上报一次")
-                                      Spacer()
-                                      if sync.busy { ProgressView() }
-                                  }
-                              }
-                              TimelineView(.periodic(from: .now, by: 1)) { _ in
-                                  HStack {
-                                      Text("实时状态")
-                                      Spacer()
-                                      Text(sync.autoOn
-                                           ? (sync.online ? "● 在线 · " + pushGap(sync.lastAutoAt) + "前推过"
-                                              : "○ 断了" + (sync.autoError.isEmpty ? "，等重连" : "：" + sync.autoError))
-                                           : "已关")
-                                          .font(.caption)
-                                          .foregroundStyle(sync.online ? Color.green : Color.red)
-                                  }
-                              }
-                              if !sync.autoError.isEmpty {
-                                  Text("上次没推上去：" + sync.autoError)
-                                      .font(.caption)
-                                      .foregroundStyle(.red)
-                              }
-                              Button {
-                                  sync.download(manager: manager)
-                              } label: {
-                                  Text("拉取站长的处理结果")
-                              }
-                              Button {
-                                  sync.checkNetwork()
-                              } label: {
-                                  Text("测一下网络通不通")
-                              }
-                              if !sync.netReport.isEmpty {
-                                  Text(sync.netReport)
-                                      .font(.caption2)
-                                      .foregroundStyle(.secondary)
-                              }
-                              Button {
-                                  sync.requestLeave("明天有事，想请一天", manager: manager, track: track)
-                              } label: {
-                                  Text("向站长请假（明天）")
-                              }
-                              HStack {
-                                  Text("请假")
-                                  Spacer()
-                                  Text(sync.leaveText)
-                                      .font(.caption)
-                                      .foregroundStyle(sync.leaveStatus == "approved" ? Color.green
-                                                       : (sync.leaveStatus == "rejected" ? Color.red : Color.secondary))
-                              }
-                              HStack {
-                                  Text("状态")
-                                  Spacer()
-                                  Text(sync.message)
-                                      .font(.caption)
-                                      .foregroundStyle(.secondary)
-                              }
-                          } header: {
-                              Text("上报给站长")
-                          } footer: {
-                              Text("点上报，今天跑了多少单、挣了多少、走的路线、在哪停了几分钟都会传到 riders/名字.json；站长在安卓「滴答站长」里就能看到。请假由站长那边批，点「拉取」看结果。")
-                                  .font(.footnote)
-                          }
-
-                          Section("计价") {
-                              numberRow("起步价（元/单）", value: $basePrice, placeholder: "2.5")
-                              numberRow("目标收入（元/天）", value: $targetIncome, placeholder: "180")
-                          }
-
-                          Section {
-                              Button {
-                                  if isWorking {
-                                      Task { await manager.stop() }
-                                  } else {
-                                      Task {
-                                          await manager.start(basePrice: basePrice,
-                                                              ordersPerHour: ordersPerHour,
-                                                              targetIncome: targetIncome,
-                                                              orders: manager.orders)
-                                      }
-                                  }
-                              } label: {
-                                  Text(isWorking ? "下班 · 收起灵动岛" : "上班 · 开灵动岛")
-                                      .frame(maxWidth: .infinity)
-                                      .font(.headline)
-                              }
-                              .buttonStyle(.borderedProminent)
-                              .tint(isWorking ? .gray : .orange)
-                          } footer: {
-                              Text(isWorking
-                                   ? "时间在走、金额就在涨；记单只是把数字校正得更准。单次最长 8 小时，跑满要重新点一次上班。"
-                                   : "上班后灵动岛显示当前应收入，接到单点岛上的按钮就能入账。")
-                                  .font(.footnote)
-                          }
-
-                          Section {
-                              HStack {
-                                  Text("实时活动")
-                                  Spacer()
-                                  Text(manager.isRunning ? "运行中 · \(manager.activityCount) 个" : "未开启")
-                                      .foregroundStyle(manager.isRunning ? .orange : .secondary)
-                              }
-                              HStack {
-                                  Text("最后动作")
-                                  Spacer()
-                                  Text(manager.lastEvent)
-                                      .foregroundStyle(.secondary)
-                              }
-                              HStack {
-                                  Text("最后刷新")
-                                  Spacer()
-                                  TimelineView(.periodic(from: .now, by: 1)) { _ in
-                                      Text(pushAgoText)
-                                          .monospacedDigit()
-                                          .foregroundStyle(pushAgoColor)
-                                  }
-                              }
-                              if let err = manager.lastError {
-                                  Text(err)
-                                      .font(.footnote)
-                                      .foregroundStyle(.red)
-                              }
-                          } header: {
-                              Text("状态")
-                          } footer: {
-                              Text("岛没出来时，这行会写清原因，照着改就行。")
-                                  .font(.footnote)
-                          }
-
-                          Section("单价倍率") {
-                              Text("倍率只作用于「预计收入」（按效率推算的那个数），不影响每单单价。")
-                              Text("早高峰 7–9 点 ×1.35　午高峰 11–13:30 ×1.40")
-                              Text("晚高峰 17–20 点 ×1.45　夜高峰 20–22 点 ×1.20")
-                              Text("其余时段 ×1.00；每单单价固定 = 起步价")
-                          }
-                          .font(.footnote)
-                          .foregroundStyle(.secondary)
+                          moneySection
+                          planSection
+                          orderSection
+                          startSection
+                          priceSection
+                          rateSection
+                          statusSection
                       }
-                      .navigationTitle("滴答到账")
-                      .sheet(isPresented: $scanning) {
-                          ScannerView(onResult: { code in
-                              sync.applyCode(code)
-                              scanning = false
-                          }, onClose: { scanning = false })
-                      }
-                      .onAppear {
-                          sync.run(manager: manager, track: track)
-                          if sync.autoOn && !loc.isRunning { loc.start() }
-                          cfg.sync()
-                          manager.refreshNow()
-                          if deepKeepAlive && !loc.isRunning { loc.start() }
-                      }
-                      .onChange(of: scenePhase) { phase in
-                          if phase == .active {
-                              manager.refreshNow()
-                              sync.run(manager: manager, track: track)
-                              if sync.autoOn && !loc.isRunning { loc.start() }
-                          }
-                      }
-                      .onChange(of: sync.autoOn) { _ in
-                          sync.run(manager: manager, track: track)
-                          if sync.autoOn && !loc.isRunning { loc.start() }
-                      }
+                      .navigationTitle("跑单")
+                      .navigationBarTitleDisplayMode(.inline)
                   }
               }
 
-              private func pushGap(_ d: Date?) -> String {
-                  guard let d = d else { return "—" }
-                  let s = Int(Date().timeIntervalSince(d))
-                  if s < 60 { return "\(s) 秒" }
-                  if s < 3600 { return "\(s / 60) 分钟" }
-                  return "\(s / 3600) 小时"
+              private var moneySection: some View {
+                  Section {
+                      HStack(spacing: 6) {
+                          Text("v9.5 · 选项卡版").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                          Text("账号登录 · 打开即连").font(.caption2).foregroundStyle(.secondary)
+                          Spacer(minLength: 0)
+                      }
+                      VStack(alignment: .leading, spacing: 2) {
+                          Text(isWorking ? "预计收入" : "还没上班")
+                              .font(.footnote)
+                              .foregroundStyle(.secondary)
+                          Text("¥" + String(format: "%.2f", manager.earned))
+                              .font(.system(size: 44, weight: .heavy, design: .rounded))
+                              .monospacedDigit()
+                              .foregroundStyle(isWorking ? Color.orange : Color.secondary)
+                          Text("已入账 ¥" + String(format: "%.2f", manager.booked))
+                              .font(.footnote)
+                              .foregroundStyle(.secondary)
+                          Text("本次 " + String(manager.sessionOrders) + " 单 · 今日 " + String(manager.orders) + " 单")
+                              .font(.footnote)
+                              .foregroundStyle(.secondary)
+                      }
+                      .padding(.vertical, 6)
+                  }
+              }
+
+              private var planSection: some View {
+                  Section {
+                      NavigationLink {
+                          PlanView()
+                      } label: {
+                          HStack(spacing: 12) {
+                              Image(systemName: "chart.pie.fill")
+                                  .font(.title3)
+                                  .foregroundStyle(Color.orange)
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text("开销计划").font(.headline)
+                                  Text("每月固定 ¥" + String(format: "%.0f", plan.monthlyBills)
+                                       + " · 可支配池 ¥" + String(format: "%.1f", plan.pool))
+                                      .font(.caption)
+                                      .foregroundStyle(.secondary)
+                              }
+                              Spacer(minLength: 0)
+                              Text("去看看").font(.caption).foregroundStyle(Color.orange)
+                              Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                          }
+                      }
+                  } footer: {
+                      Text("今天的钱怎么分、心愿还差几天，点进去看。")
+                          .font(.footnote)
+                  }
+              }
+
+              private var orderSection: some View {
+                  Section {
+                      Button {
+                          manager.recordOrder()
+                      } label: {
+                          HStack {
+                              Image(systemName: "plus.circle.fill")
+                              Text("接到一单").font(.headline)
+                              Spacer()
+                              Text("+¥" + String(format: "%.2f", manager.unitPrice()))
+                                  .font(.headline)
+                                  .monospacedDigit()
+                          }
+                          .frame(maxWidth: .infinity)
+                          .padding(.vertical, 10)
+                          .foregroundStyle(Color.white)
+                      }
+                      .listRowBackground(isWorking ? Color.orange : Color.gray.opacity(0.35))
+                      .disabled(!isWorking)
+
+                      Button(role: .destructive) {
+                          manager.undoOrder()
+                      } label: {
+                          Text("点错了 · 撤销一单").frame(maxWidth: .infinity)
+                      }
+                      .disabled(!isWorking || manager.orders == 0)
+                  } header: {
+                      Text("记单")
+                  } footer: {
+                      Text(isWorking
+                           ? "点一次入账 " + String(format: "%.2f", manager.unitPrice()) + " 元。锁屏和灵动岛也能直接点。"
+                           : "先点下面的上班，灵动岛出现后就能记单了。")
+                          .font(.footnote)
+                  }
+              }
+
+              private var startSection: some View {
+                  Section {
+                      Button {
+                          if isWorking {
+                              Task { await manager.stop() }
+                          } else {
+                              Task {
+                                  await manager.start(basePrice: basePrice,
+                                                      ordersPerHour: ordersPerHour,
+                                                      targetIncome: targetIncome,
+                                                      orders: manager.orders)
+                              }
+                          }
+                      } label: {
+                          Text(isWorking ? "下班 · 收起灵动岛" : "上班 · 开灵动岛")
+                              .frame(maxWidth: .infinity)
+                              .font(.headline)
+                      }
+                      .buttonStyle(.borderedProminent)
+                      .tint(isWorking ? Color.gray : Color.orange)
+                  } footer: {
+                      Text(isWorking
+                           ? "时间在走、金额就在涨。单次最长 8 小时，跑满要重新点一次上班。"
+                           : "上班后灵动岛显示当前应收入，接到单点岛上的按钮就能入账。")
+                          .font(.footnote)
+                  }
+              }
+
+              private var priceSection: some View {
+                  Section("计价") {
+                      numberRow("起步价（元/单）", value: $basePrice, placeholder: "2.5")
+                      numberRow("目标收入（元/天）", value: $targetIncome, placeholder: "180")
+                  }
+              }
+
+              private var rateSection: some View {
+                  Section("单价倍率") {
+                      Text("倍率只作用于「预计收入」，不影响每单单价。")
+                      Text("早高峰 7–9 点 ×1.35　午高峰 11–13:30 ×1.40")
+                      Text("晚高峰 17–20 点 ×1.45　夜高峰 20–22 点 ×1.20")
+                      Text("其余时段 ×1.00；每单单价固定 = 起步价")
+                  }
+                  .font(.footnote)
+                  .foregroundStyle(.secondary)
+              }
+
+              private var statusSection: some View {
+                  Section {
+                      HStack {
+                          Text("实时活动")
+                          Spacer()
+                          Text(manager.isRunning ? "运行中 · \(manager.activityCount) 个" : "未开启")
+                              .foregroundStyle(manager.isRunning ? Color.orange : Color.secondary)
+                      }
+                      HStack {
+                          Text("最后动作")
+                          Spacer()
+                          Text(manager.lastEvent).foregroundStyle(.secondary)
+                      }
+                      HStack {
+                          Text("最后刷新")
+                          Spacer()
+                          TimelineView(.periodic(from: .now, by: 1)) { _ in
+                              Text(pushAgoText)
+                                  .monospacedDigit()
+                                  .foregroundStyle(pushAgoColor)
+                          }
+                      }
+                      if let err = manager.lastError {
+                          Text(err).font(.footnote).foregroundStyle(.red)
+                      }
+                  } header: {
+                      Text("状态")
+                  } footer: {
+                      Text("岛没出来时，这行会写清原因。").font(.footnote)
+                  }
               }
 
               private var pushAgoText: String {
@@ -3637,12 +3440,6 @@ jobs:
                   return Date().timeIntervalSince(t) > 45 ? .red : .secondary
               }
 
-              private func openAppSettings() {
-                  if let url = URL(string: UIApplication.openSettingsURLString) {
-                      UIApplication.shared.open(url)
-                  }
-              }
-
               private func numberRow(_ title: String, value: Binding<Double>, placeholder: String) -> some View {
                   HStack {
                       Text(title)
@@ -3652,6 +3449,274 @@ jobs:
                           .keyboardType(.decimalPad)
                   }
               }
+          }
+
+          // MARK: - 轨迹
+
+          struct TrackTab: View {
+              @StateObject private var track = TrackStore.shared
+              @StateObject private var manager = LiveActivityManager.shared
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          Section {
+                              NavigationLink {
+                                  RoutePage()
+                              } label: {
+                                  ZStack(alignment: .bottomTrailing) {
+                                      RouteMapView(points: track.points, stops: track.stops, interactive: false)
+                                          .frame(height: 210)
+                                          .clipShape(RoundedRectangle(cornerRadius: 12))
+                                      Text("看完整轨迹 ›")
+                                          .font(.caption2.weight(.bold))
+                                          .foregroundStyle(Color.white)
+                                          .padding(.horizontal, 9)
+                                          .padding(.vertical, 5)
+                                          .background(Color.black.opacity(0.55), in: Capsule())
+                                          .padding(8)
+                                  }
+                              }
+                              .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+                          }
+
+                          Section {
+                              HStack {
+                                  Text("今日里程")
+                                  Spacer()
+                                  Text(track.kmText + " 公里")
+                                      .monospacedDigit()
+                                      .foregroundStyle(Color.orange)
+                              }
+                              HStack {
+                                  Text("停留")
+                                  Spacer()
+                                  Text(track.stops.isEmpty ? "还没停过" : track.stopCountText)
+                                      .monospacedDigit()
+                                      .foregroundStyle(track.stops.isEmpty ? Color.secondary : Color.blue)
+                              }
+                              HStack {
+                                  Text("轨迹点")
+                                  Spacer()
+                                  Text("\(track.points.count) 个")
+                                      .monospacedDigit()
+                                      .foregroundStyle(.secondary)
+                              }
+                              Button(role: .destructive) {
+                                  track.clear()
+                              } label: {
+                                  Text("清空今天的轨迹")
+                              }
+                              .disabled(track.points.isEmpty)
+                          } header: {
+                              Text("今天这一趟")
+                          } footer: {
+                              Text("上班后自动记，锁屏、装兜里也在记。只存在这台手机上；每天零点自动清空重记。")
+                                  .font(.footnote)
+                          }
+                      }
+                      .navigationTitle("轨迹")
+                      .navigationBarTitleDisplayMode(.inline)
+                  }
+              }
+          }
+
+          // MARK: - 动态
+
+          struct FeedTab: View {
+              var body: some View {
+                  NavigationStack {
+                      ShareView()
+                  }
+              }
+          }
+
+          // MARK: - 设置
+
+          struct SettingsTab: View {
+              @StateObject private var manager = LiveActivityManager.shared
+              @StateObject private var sync = SyncRemote.shared
+              @StateObject private var cfg = ConfigCenter.shared
+              @StateObject private var loc = LocationKeeper.shared
+              @AppStorage("deepKeepAlive") private var deepKeepAlive: Bool = true
+              @State private var scanning = false
+
+              var body: some View {
+                  NavigationStack {
+                      Form {
+                          AccountCard()
+                          reportSection
+                          cloudSection
+                          keepSection
+                          networkSection
+                      }
+                      .navigationTitle("设置")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .sheet(isPresented: $scanning) {
+                          ScannerView(onResult: { code in
+                              sync.applyCode(code)
+                              scanning = false
+                          }, onClose: { scanning = false })
+                      }
+                  }
+              }
+
+              private var reportSection: some View {
+                  Section {
+                      TextField("我的名字（站长按这个认人）", text: $sync.riderName)
+                      TextField("或手动填 token（一般不用管）", text: $sync.token)
+                          .textInputAutocapitalization(.never)
+                          .autocorrectionDisabled()
+                      TextField("仓库 owner/repo", text: $sync.repo)
+                          .textInputAutocapitalization(.never)
+                          .autocorrectionDisabled()
+                      Toggle("实时上报（每 10 秒自动推一次）", isOn: $sync.autoOn)
+                      Button {
+                          sync.upload(manager: manager, track: TrackStore.shared)
+                      } label: {
+                          HStack {
+                              Text("立刻上报一次")
+                              Spacer()
+                              if sync.busy { ProgressView() }
+                          }
+                      }
+                      TimelineView(.periodic(from: .now, by: 1)) { _ in
+                          HStack {
+                              Text("实时状态")
+                              Spacer()
+                              Text(syncStatusText)
+                                  .font(.caption)
+                                  .foregroundStyle(sync.online ? Color.green : Color.red)
+                          }
+                      }
+                      if !sync.autoError.isEmpty {
+                          Text("上次没推上去：" + sync.autoError)
+                              .font(.caption)
+                              .foregroundStyle(.red)
+                      }
+                      Button {
+                          scanning = true
+                      } label: {
+                          HStack {
+                              Text("扫站长的绑定码（一般不用）")
+                              Spacer()
+                              Image(systemName: "qrcode.viewfinder")
+                          }
+                      }
+                      Button {
+                          sync.checkNetwork()
+                      } label: {
+                          Text("测一下网络通不通")
+                      }
+                      if !sync.netReport.isEmpty {
+                          Text(sync.netReport).font(.caption2).foregroundStyle(.secondary)
+                      }
+                  } header: {
+                      Text("上报给站长")
+                  } footer: {
+                      Text("今天跑了多少单、挣了多少、走的路线、在哪停了几分钟都会传到 riders/名字.json。")
+                          .font(.footnote)
+                  }
+              }
+
+              private var syncStatusText: String {
+                  if !sync.autoOn { return "已关" }
+                  if sync.online { return "● 在线 · " + gapText(sync.lastAutoAt) + "前推过" }
+                  return "○ 断了" + (sync.autoError.isEmpty ? "，等重连" : "：" + sync.autoError)
+              }
+
+              private var cloudSection: some View {
+                  Section {
+                      Button {
+                          cfg.sync()
+                      } label: {
+                          HStack {
+                              if cfg.syncing { ProgressView().padding(.trailing, 2) }
+                              Text(cfg.syncing ? "正在同步…" : "同步云端配置")
+                              Spacer()
+                              Text(cfg.remoteVersion.isEmpty ? "未取到版本" : "云端 v" + cfg.remoteVersion)
+                                  .font(.caption)
+                                  .foregroundStyle(.secondary)
+                          }
+                      }
+                      if !cfg.note.isEmpty {
+                          Text(cfg.note).font(.footnote).foregroundStyle(.secondary)
+                      }
+                      HStack {
+                          Text("状态")
+                          Spacer()
+                          Text(cfg.lastError ?? cfg.syncText)
+                              .font(.caption)
+                              .foregroundStyle(cfg.lastError == nil ? Color.secondary : Color.red)
+                      }
+                  } header: {
+                      Text("云端配置")
+                  } footer: {
+                      Text("起步价、每小时单量、目标收入、各时段倍率存在 GitHub 上一份 json 里，改数字不用重装。")
+                          .font(.footnote)
+                  }
+              }
+
+              private var keepSection: some View {
+                  Section {
+                      Toggle(isOn: $deepKeepAlive) {
+                          VStack(alignment: .leading, spacing: 2) {
+                              Text("深度保活（定位常驻）")
+                              Text(loc.statusText).font(.caption).foregroundStyle(.secondary)
+                          }
+                      }
+                      .onChange(of: deepKeepAlive) { on in
+                          if on { loc.start() } else { loc.stop() }
+                      }
+                      if loc.needAlwaysHint {
+                          Button {
+                              openAppSettings()
+                          } label: {
+                              HStack {
+                                  Image(systemName: "exclamationmark.triangle.fill")
+                                  Text("定位还没设成「始终」→ 去设置").font(.subheadline.weight(.semibold))
+                                  Spacer()
+                                  Image(systemName: "chevron.right").font(.caption)
+                              }
+                              .foregroundStyle(.red)
+                          }
+                      }
+                  } header: {
+                      Text("后台")
+                  } footer: {
+                      Text("灵动岛的钱只有 App 在后台活着时才涨。定位必须在设置里选「始终」，只选“使用 App 时允许”一锁屏就停。")
+                          .font(.footnote)
+                  }
+              }
+
+              private var networkSection: some View {
+                  Section {
+                      HStack {
+                          Text("App 版本")
+                          Spacer()
+                          Text("v9.5").foregroundStyle(.secondary)
+                      }
+                      Text("滴答到账 · 账号登录 · 位置共享 · 四个选项卡")
+                          .font(.caption2)
+                          .foregroundStyle(.secondary)
+                  } header: {
+                      Text("关于")
+                  }
+              }
+
+              private func openAppSettings() {
+                  if let url = URL(string: UIApplication.openSettingsURLString) {
+                      UIApplication.shared.open(url)
+                  }
+              }
+          }
+
+          func gapText(_ d: Date?) -> String {
+              guard let d = d else { return "—" }
+              let s = Int(Date().timeIntervalSince(d))
+              if s < 60 { return "\(s) 秒" }
+              if s < 3600 { return "\(s / 60) 分钟" }
+              return "\(s / 3600) 小时"
           }
 
           #Preview {
