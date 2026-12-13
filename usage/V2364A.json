@@ -1,0 +1,18 @@
+{
+  "app": "滴答监测",
+  "role": "watch",
+  "name": "V2364A",
+  "day": "2026-12-13",
+  "updatedAt": 1797130593387,
+  "screenOn": true,
+  "unlocked": false,
+  "using": false,
+  "onPhoneSeconds": 0,
+  "screenSeconds": 549,
+  "current": {
+    "pkg": "",
+    "app": "",
+    "minutes": 0
+  },
+  "apps": []
+}
