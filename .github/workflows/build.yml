@@ -2308,6 +2308,7 @@ jobs:
           //
 
           import Foundation
+          import SwiftUI
           import Combine
           import CoreLocation
           import UIKit
@@ -2686,6 +2687,36 @@ jobs:
                   return dev
               }
           }
+
+          /// 设置页里那个「动态」入口，单独成一个 View，免得主 Form 太复杂编译超时
+          struct ShareEntry: View {
+              var body: some View {
+                  Section {
+                      NavigationLink {
+                          ShareView()
+                      } label: {
+                          HStack(spacing: 12) {
+                              Image(systemName: "location.circle.fill")
+                                  .font(.title3)
+                                  .foregroundStyle(Color.green)
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text("动态")
+                                  Text("谁在哪、到没到家、手机在用什么")
+                                      .font(.caption2)
+                                      .foregroundStyle(Color.secondary)
+                              }
+                              Spacer()
+                          }
+                      }
+                  } header: {
+                      Text("位置共享")
+                  } footer: {
+                      Text("每台设备把自己的位置和报备写进仓库 share/，这里合并成一条时间线。不做第三方服务器。")
+                          .font(.footnote)
+                  }
+              }
+          }
+
           struct ShareView: View {
               @ObservedObject private var board = ShareBoard.shared
 
@@ -3009,29 +3040,7 @@ jobs:
                                   .font(.footnote)
                           }
 
-                          Section {
-                              NavigationLink {
-                                  ShareView()
-                              } label: {
-                                  HStack(spacing: 12) {
-                                      Image(systemName: "location.circle.fill")
-                                          .font(.title3)
-                                          .foregroundStyle(.green)
-                                      VStack(alignment: .leading, spacing: 2) {
-                                          Text("动态")
-                                          Text("谁在哪、到没到家、手机在用什么")
-                                              .font(.caption2)
-                                              .foregroundStyle(.secondary)
-                                      }
-                                      Spacer()
-                                  }
-                              }
-                          } header: {
-                              Text("位置共享")
-                          } footer: {
-                              Text("每台设备把自己的位置和报备写进仓库 share/，这里合并成一条时间线。不做任何第三方服务器。")
-                                  .font(.footnote)
-                          }
+                          ShareEntry()
 
                           Section {
                               NavigationLink {
