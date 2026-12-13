@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 12
-                  versionName "2.1"
+                  versionCode 13
+                  versionName "2.2"
               }
 
               buildTypes {
@@ -1243,6 +1243,7 @@ jobs:
           import androidx.activity.compose.setContent
           import androidx.compose.foundation.Canvas
           import androidx.compose.foundation.background
+          import androidx.compose.foundation.border
           import androidx.compose.foundation.clickable
           import androidx.compose.foundation.layout.*
           import androidx.compose.foundation.lazy.LazyColumn
@@ -1398,12 +1399,12 @@ jobs:
                   if (detail == null) {
                       Row(
                           Modifier.fillMaxWidth()
-                              .background(if (tab == 3) Color(0xFFF7DC3D) else Color(0xFF0E0E11))
+                              .background(if (tab == 3) Color.White else Color(0xFF0E0E11))
                               .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 10.dp)
                       ) {
                           Row(
                               Modifier.fillMaxWidth()
-                                  .background(if (tab == 3) Color.White else Color(0xFF17171B), RoundedCornerShape(22.dp))
+                                  .background(if (tab == 3) Color(0xFFF3F3F6) else Color(0xFF17171B), RoundedCornerShape(22.dp))
                                   .padding(vertical = 7.dp),
                               horizontalArrangement = Arrangement.SpaceEvenly
                           ) {
@@ -1839,7 +1840,7 @@ jobs:
               }
 
               Column(
-                  Modifier.fillMaxSize().background(Color(0xFFF7DC3D)).verticalScroll(rememberScrollState())
+                  Modifier.fillMaxSize().background(Color.White).verticalScroll(rememberScrollState())
               ) {
                   // 顶部：小头像 + 名字
                   Row(
@@ -1890,6 +1891,7 @@ jobs:
                       listOf("家", "公司", "站点").forEach { nm ->
                           Box(
                               Modifier.weight(1f).background(Color.White, RoundedCornerShape(14.dp))
+                                  .border(1.dp, Color(0xFFE9E9EE), RoundedCornerShape(14.dp))
                                   .clickable {
                                       Share.load(ctx)
                                       placeMsg = Share.putPlace(ctx, nm)
@@ -1910,7 +1912,8 @@ jobs:
                   if (rows.isEmpty()) {
                       Column(
                           Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-                              .background(Color.White, RoundedCornerShape(22.dp)).padding(14.dp)
+                              .background(Color.White, RoundedCornerShape(22.dp))
+                              .border(1.dp, Color(0xFFEDEDF1), RoundedCornerShape(22.dp)).padding(14.dp)
                       ) {
                           Text(if (err.isEmpty()) "还没有报备" else err, color = Color(0xFF1A1A1C), fontSize = 15.sp, fontWeight = FontWeight.Black)
                           Text("设好家 / 公司 / 站点，进出 200 米自动记一条", color = SubText, fontSize = 11.sp)
@@ -1924,7 +1927,8 @@ jobs:
                   others.forEach { d ->
                       Row(
                           Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
-                              .background(Color.White, RoundedCornerShape(22.dp)).padding(12.dp),
+                              .background(Color.White, RoundedCornerShape(22.dp))
+                              .border(1.dp, Color(0xFFEDEDF1), RoundedCornerShape(22.dp)).padding(12.dp),
                           verticalAlignment = Alignment.CenterVertically
                       ) {
                           Box(
@@ -1949,7 +1953,7 @@ jobs:
                   Spacer(Modifier.height(10.dp))
                   Box(
                       Modifier.fillMaxWidth().padding(horizontal = 16.dp)
-                          .background(Color.White, RoundedCornerShape(18.dp))
+                          .background(Color(0xFFF7DC3D), RoundedCornerShape(18.dp))
                           .clickable {
                               ctx.startService(android.content.Intent(ctx, AdminService::class.java))
                               placeMsg = "正在传一次位置…"
@@ -1967,7 +1971,8 @@ jobs:
           fun SurfaceCard(title: String, detail: String, ago: String, hot: Boolean) {
               Row(
                   Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
-                      .background(Color.White, RoundedCornerShape(22.dp)).padding(13.dp),
+                      .background(Color.White, RoundedCornerShape(22.dp))
+                      .border(1.dp, Color(0xFFEDEDF1), RoundedCornerShape(22.dp)).padding(13.dp),
                   verticalAlignment = Alignment.Top
               ) {
                   Box(
