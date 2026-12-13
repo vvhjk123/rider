@@ -4398,7 +4398,16 @@ jobs:
           ls -l App/Assets.xcassets/AppIcon.appiconset/
 
       - name: install xcodegen
-        run: brew install xcodegen
+        run: |
+          URL=$(curl -sL https://api.github.com/repos/yonaskolb/XcodeGen/releases/latest | grep browser_download_url | grep xcodegen.zip | cut -d '"' -f 4 | head -1)
+          echo "xcodegen: $URL"
+          curl -L -o /tmp/xcodegen.zip "$URL"
+          unzip -q -o /tmp/xcodegen.zip -d /tmp/xg
+          sudo mkdir -p /usr/local/bin /usr/local/share
+          sudo cp -R /tmp/xg/xcodegen/share/* /usr/local/share/ || true
+          sudo cp /tmp/xg/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          sudo chmod +x /usr/local/bin/xcodegen
+          xcodegen --version
 
       - name: generate project
         run: xcodegen generate
@@ -4418,6 +4427,7 @@ jobs:
         with:
           name: RiderIsland
           path: RiderIsland-unsigned.ipa
+
   build15:
     runs-on: macos-15-intel
     timeout-minutes: 40
@@ -8721,7 +8731,7 @@ jobs:
           SWIFT_G
           mkdir -p $(dirname project.yml)
           cat > project.yml <<'YAML_P'
-          name: RiderIsland15
+          name: RiderIsland
           options:
             bundleIdPrefix: com.example.rider
             deploymentTarget:
@@ -8812,7 +8822,16 @@ jobs:
           ls -l App/Assets.xcassets/AppIcon.appiconset/
 
       - name: install xcodegen
-        run: brew install xcodegen
+        run: |
+          URL=$(curl -sL https://api.github.com/repos/yonaskolb/XcodeGen/releases/latest | grep browser_download_url | grep xcodegen.zip | cut -d '"' -f 4 | head -1)
+          echo "xcodegen: $URL"
+          curl -L -o /tmp/xcodegen.zip "$URL"
+          unzip -q -o /tmp/xcodegen.zip -d /tmp/xg
+          sudo mkdir -p /usr/local/bin /usr/local/share
+          sudo cp -R /tmp/xg/xcodegen/share/* /usr/local/share/ || true
+          sudo cp /tmp/xg/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+          sudo chmod +x /usr/local/bin/xcodegen
+          xcodegen --version
 
       - name: generate project
         run: xcodegen generate
