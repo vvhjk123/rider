@@ -3451,8 +3451,7 @@ jobs:
                           .padding(.top, 6)
                       }
                       .background(Color.white)
-                      .navigationTitle("跑单")
-                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar(.hidden, for: .navigationBar)
                   }
               }
 
@@ -3794,8 +3793,7 @@ jobs:
                           .padding(.top, 6)
                       }
                       .background(Color.white)
-                      .navigationTitle("轨迹")
-                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar(.hidden, for: .navigationBar)
                   }
               }
           }
@@ -3845,30 +3843,13 @@ jobs:
                                   }
                               }
 
-                              DidaCard {
-                                  VStack(spacing: 0) {
-                                      CardTitle(text: "关于").frame(maxWidth: .infinity, alignment: .leading)
-                                      HStack {
-                                          Text("App 版本").font(.system(size: 14))
-                                          Spacer()
-                                          Text("v9.9").font(.system(size: 14, weight: .semibold))
-                                              .foregroundStyle(Color(white: 0.45))
-                                      }
-                                      .padding(.vertical, 11)
-                                      Text("滴答到账 · 本地记账 · 不联网 · 三个选项卡")
-                                          .font(.system(size: 11))
-                                          .foregroundStyle(Color(white: 0.55))
-                                          .frame(maxWidth: .infinity, alignment: .leading)
-                                  }
-                              }
                               Spacer(minLength: 8)
                           }
                           .padding(.horizontal, 16)
                           .padding(.top, 6)
                       }
                       .background(Color.white)
-                      .navigationTitle("设置")
-                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar(.hidden, for: .navigationBar)
                   }
               }
 
