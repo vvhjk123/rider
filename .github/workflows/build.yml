@@ -84,9 +84,9 @@ jobs:
                   let h = Double(Calendar.current.component(.hour, from: date))
                        + Double(Calendar.current.component(.minute, from: date)) / 60.0
                   switch h {
-                  case 7..<9:      return cfg("factorMorning", 1.35)   // 早高峰
-                  case 11..<13.5:  return cfg("factorNoon", 1.40)      // 午高峰
-                  case 17..<20:    return cfg("factorEvening", 1.45)   // 晚高峰
+                  case 7..<10.5:   return cfg("factorMorning", 1.35)   // 早高峰
+                  case 10.5..<13.5: return cfg("factorNoon", 1.40)     // 午高峰
+                  case 17.5..<20:  return cfg("factorEvening", 1.45)   // 晚高峰
                   case 20..<22:    return cfg("factorNight", 1.20)     // 夜高峰
                   case 22..<24, 0..<6: return cfg("factorOther", 1.00) // 深夜不打折
                   case 13.5..<17:  return cfg("factorOther", 1.00)     // 下午低谷不打折
@@ -98,9 +98,9 @@ jobs:
                   let h = Double(Calendar.current.component(.hour, from: date))
                        + Double(Calendar.current.component(.minute, from: date)) / 60.0
                   switch h {
-                  case 7..<9:      return "早高峰"
-                  case 11..<13.5:  return "午高峰"
-                  case 17..<20:    return "晚高峰"
+                  case 7..<10.5:   return "早高峰"
+                  case 10.5..<13.5: return "午高峰"
+                  case 17.5..<20:  return "晚高峰"
                   case 20..<22:    return "夜高峰"
                   case 22..<24, 0..<6: return "深夜"
                   case 13.5..<17:  return "下午低谷"
@@ -3291,6 +3291,151 @@ jobs:
               }
           }
           SWIFT_T
+          mkdir -p $(dirname App/ShiftStore.swift)
+          cat > App/ShiftStore.swift <<'SWIFT_U'
+          //
+          //  ShiftStore.swift
+          //  按平台班次排班：午高峰 / 下午茶1 / 晚高峰 / 夜宵1
+          //  记录每个班次的在线时长与完单量，只存本机
+          //
+
+          import Foundation
+          import Combine
+
+          struct Shift: Identifiable {
+              let id: String
+              let name: String
+              let start: Int          // 当天第几分钟
+              let end: Int
+              let targetMinutes: Int
+              let targetOrders: Int
+
+              var timeText: String {
+                  Shift.hhmm(start) + "~" + Shift.hhmm(end)
+              }
+
+              var targetTimeText: String {
+                  let h = targetMinutes / 60
+                  let m = targetMinutes % 60
+                  return "\(h)时\(m)分"
+              }
+
+              static func hhmm(_ minutes: Int) -> String {
+                  let h = minutes / 60
+                  let m = minutes % 60
+                  return String(format: "%02d:%02d", h, m)
+              }
+          }
+
+          @MainActor
+          final class ShiftStore: ObservableObject {
+
+              static let shared = ShiftStore()
+
+              let shifts: [Shift] = [
+                  Shift(id: "noon", name: "午高峰", start: 10 * 60 + 30, end: 13 * 60 + 30,
+                        targetMinutes: 150, targetOrders: 9),
+                  Shift(id: "tea1", name: "下午茶1", start: 13 * 60 + 30, end: 15 * 60 + 30,
+                        targetMinutes: 90, targetOrders: 3),
+                  Shift(id: "evening", name: "晚高峰", start: 17 * 60 + 30, end: 20 * 60,
+                        targetMinutes: 120, targetOrders: 7),
+                  Shift(id: "night1", name: "夜宵1", start: 20 * 60, end: 22 * 60,
+                        targetMinutes: 90, targetOrders: 3)
+              ]
+
+              @Published private(set) var orders: [String: Int] = [:]
+              @Published private(set) var minutes: [String: Int] = [:]
+
+              private var dayKey: String = ""
+              private var lastTick: Date = Date()
+              private var lastOrders: Int = 0
+
+              private init() {
+                  dayKey = Self.todayKey()
+                  reload()
+                  lastOrders = UserDefaults.standard.integer(forKey: "todayOrders")
+                  lastTick = Date()
+              }
+
+              func reload() {
+                  var o: [String: Int] = [:]
+                  var m: [String: Int] = [:]
+                  for s in shifts {
+                      o[s.id] = UserDefaults.standard.integer(forKey: key(s.id, "orders"))
+                      m[s.id] = UserDefaults.standard.integer(forKey: key(s.id, "minutes"))
+                  }
+                  orders = o
+                  minutes = m
+              }
+
+              /// 每 15–20 秒推一次：算出这段时间落在哪个班次上
+              func tick(isWorking: Bool, ordersToday: Int) {
+                  let now = Date()
+                  let today = Self.todayKey()
+                  if today != dayKey {
+                      dayKey = today
+                      lastOrders = ordersToday
+                      lastTick = now
+                      reload()
+                      return
+                  }
+
+                  let deltaOrders = ordersToday - lastOrders
+                  lastOrders = ordersToday
+
+                  if isWorking, let s = shift(at: lastTick) {
+                      let add = Int(now.timeIntervalSince(lastTick))
+                      if add > 0 && add < 600 {
+                          bump(s.id, "minutes", minutes[s.id, default: 0] + add)
+                      }
+                  }
+
+                  if deltaOrders > 0, let s = shift(at: now) ?? shift(at: lastTick) {
+                      bump(s.id, "orders", orders[s.id, default: 0] + deltaOrders)
+                  }
+
+                  lastTick = now
+              }
+
+              func currentShiftId() -> String? {
+                  shift(at: Date())?.id
+              }
+
+              func ordersOf(_ id: String) -> Int { orders[id, default: 0] }
+              func minutesOf(_ id: String) -> Int { minutes[id, default: 0] }
+
+              func timeText(_ minutes: Int) -> String {
+                  "\(minutes / 60)时\(minutes % 60)分"
+              }
+
+              // MARK: - 内部
+
+              private func shift(at date: Date) -> Shift? {
+                  let c = Calendar.current.dateComponents([.hour, .minute], from: date)
+                  let m = (c.hour ?? 0) * 60 + (c.minute ?? 0)
+                  return shifts.first { m >= $0.start && m < $0.end }
+              }
+
+              private func bump(_ id: String, _ kind: String, _ value: Int) {
+                  if kind == "minutes" {
+                      minutes[id] = value
+                  } else {
+                      orders[id] = value
+                  }
+                  UserDefaults.standard.set(value, forKey: key(id, kind))
+              }
+
+              private func key(_ id: String, _ kind: String) -> String {
+                  "shift_" + dayKey + "_" + id + "_" + kind
+              }
+
+              private static func todayKey() -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyyMMdd"
+                  return f.string(from: Date())
+              }
+          }
+          SWIFT_U
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -3364,6 +3509,23 @@ jobs:
               }
           }
 
+          struct BarLine: View {
+              let ratio: Double
+              let color: Color
+
+              var body: some View {
+                  GeometryReader { g in
+                      ZStack(alignment: .leading) {
+                          Capsule().fill(Color(white: 0.93))
+                          Capsule()
+                              .fill(color)
+                              .frame(width: max(3, g.size.width * CGFloat(ratio)))
+                      }
+                  }
+                  .frame(height: 6)
+              }
+          }
+
           struct CardTitle: View {
               let text: String
               var body: some View {
@@ -3424,6 +3586,7 @@ jobs:
           struct WorkTab: View {
               @StateObject private var manager = LiveActivityManager.shared
               @StateObject private var plan = PlanStore.shared
+              @StateObject private var shifts = ShiftStore.shared
               @AppStorage("basePrice") private var basePrice: Double = 2.5
               @AppStorage("ordersPerHour") private var ordersPerHour: Double = 6
               @AppStorage("targetIncome") private var targetIncome: Double = 180
@@ -3435,6 +3598,7 @@ jobs:
                       ScrollView {
                           VStack(spacing: 14) {
                               heroCard
+                              shiftCard
                               planCard
                               orderCard
                               startCard
@@ -3452,6 +3616,12 @@ jobs:
                       }
                       .background(Color.white)
                       .toolbar(.hidden, for: .navigationBar)
+                      .onAppear {
+                          shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders)
+                      }
+                      .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
+                          shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders)
+                      }
                   }
               }
 
@@ -3492,6 +3662,72 @@ jobs:
                   .padding(18)
                   .frame(maxWidth: .infinity, alignment: .leading)
                   .background(didaYellow, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+              }
+
+              private var shiftCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 14) {
+                          HStack(spacing: 6) {
+                              CardTitle(text: "今日班次")
+                              Spacer(minLength: 0)
+                              Text("按平台班次排")
+                                  .font(.system(size: 10.5))
+                                  .foregroundStyle(Color(white: 0.62))
+                          }
+                          ForEach(shifts.shifts) { s in
+                              shiftRow(s)
+                          }
+                      }
+                  }
+              }
+
+              private func shiftRow(_ s: Shift) -> some View {
+                  let now = shifts.currentShiftId() == s.id
+                  let done = shifts.minutesOf(s.id)
+                  let cnt = shifts.ordersOf(s.id)
+                  let timeRatio = min(1.0, Double(done) / Double(max(1, s.targetMinutes)))
+                  let orderRatio = min(1.0, Double(cnt) / Double(max(1, s.targetOrders)))
+                  return VStack(alignment: .leading, spacing: 8) {
+                      HStack(spacing: 6) {
+                          Text(s.name)
+                              .font(.system(size: 15, weight: .black))
+                              .foregroundStyle(didaInk)
+                          Text(s.timeText)
+                              .font(.system(size: 11, weight: .semibold))
+                              .foregroundStyle(Color(white: 0.5))
+                          Spacer(minLength: 0)
+                          if now {
+                              Text("进行中")
+                                  .font(.system(size: 9.5, weight: .black))
+                                  .foregroundStyle(didaInk)
+                                  .padding(.horizontal, 7)
+                                  .padding(.vertical, 3)
+                                  .background(didaYellow, in: Capsule())
+                          }
+                      }
+                      HStack(spacing: 6) {
+                          Text("在线")
+                              .font(.system(size: 11))
+                              .foregroundStyle(Color(white: 0.55))
+                          Text(shifts.timeText(done) + " / " + s.targetTimeText)
+                              .font(.system(size: 12, weight: .bold))
+                              .monospacedDigit()
+                              .foregroundStyle(didaInk)
+                          Spacer(minLength: 0)
+                      }
+                      BarLine(ratio: timeRatio, color: didaInk.opacity(0.75))
+                      HStack(spacing: 6) {
+                          Text("完单")
+                              .font(.system(size: 11))
+                              .foregroundStyle(Color(white: 0.55))
+                          Text(String(cnt) + " / " + String(s.targetOrders) + " 单")
+                              .font(.system(size: 12, weight: .bold))
+                              .monospacedDigit()
+                              .foregroundStyle(didaInk)
+                          Spacer(minLength: 0)
+                      }
+                      BarLine(ratio: orderRatio, color: Color.orange)
+                  }
               }
 
               private var planCard: some View {
@@ -3645,8 +3881,9 @@ jobs:
                       VStack(alignment: .leading, spacing: 6) {
                           CardTitle(text: "单价倍率")
                           Text("倍率只作用于「预计收入」，不影响每单单价。")
-                          Text("早高峰 7–9 点 ×1.35　午高峰 11–13:30 ×1.40")
-                          Text("晚高峰 17–20 点 ×1.45　夜高峰 20–22 点 ×1.20")
+                          Text("早高峰 7:00–10:30 ×1.35　午高峰 10:30–13:30 ×1.40")
+                          Text("下午茶 13:30–15:30 ×1.00　晚高峰 17:30–20:00 ×1.45")
+                          Text("夜宵 20:00–22:00 ×1.20")
                           Text("其余时段 ×1.00；每单单价固定 = 起步价")
                       }
                       .font(.system(size: 12))
@@ -3805,6 +4042,12 @@ jobs:
                       }
                       .background(Color.white)
                       .toolbar(.hidden, for: .navigationBar)
+                      .onAppear {
+                          shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders)
+                      }
+                      .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
+                          shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders)
+                      }
                   }
               }
           }
@@ -3861,6 +4104,12 @@ jobs:
                       }
                       .background(Color.white)
                       .toolbar(.hidden, for: .navigationBar)
+                      .onAppear {
+                          shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders)
+                      }
+                      .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
+                          shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders)
+                      }
                   }
               }
 
