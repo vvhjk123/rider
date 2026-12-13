@@ -3455,6 +3455,18 @@ jobs:
                   }
               }
 
+              private var heroMoney: String {
+                  "¥" + String(format: "%.2f", manager.earned)
+              }
+
+              private var heroSub: String {
+                  let booked = String(format: "%.2f", manager.booked)
+                  let head = "已入账 ¥" + booked
+                  let mid = "　本次 " + String(manager.sessionOrders) + " 单"
+                  let tail = " · 今日 " + String(manager.orders) + " 单"
+                  return head + mid + tail
+              }
+
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
@@ -3469,11 +3481,10 @@ jobs:
                       Text(isWorking ? "预计收入" : "还没上班")
                           .font(.system(size: 13, weight: .semibold))
                           .opacity(0.6)
-                      Text("¥" + String(format: "%.2f", manager.earned))
+                      Text(heroMoney)
                           .font(.system(size: 48, weight: .black, design: .rounded))
                           .monospacedDigit()
-                      Text("已入账 ¥" + String(format: "%.2f", manager.booked)
-                           + "　本次 " + String(manager.sessionOrders) + " 单 · 今日 " + String(manager.orders) + " 单")
+                      Text(heroSub)
                           .font(.system(size: 12, weight: .semibold))
                           .opacity(0.62)
                   }
