@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 10
-                  versionName "1.9"
+                  versionCode 11
+                  versionName "2.0"
               }
 
               buildTypes {
@@ -1390,7 +1390,7 @@ jobs:
                           tab == 0 -> OverviewPage(riders, msg) { selected = it }
                           tab == 1 -> RidersPage(riders, msg) { selected = it }
                           tab == 2 -> MonitorPage(ctx) { refresh() }
-                          tab == 3 -> SharePage()
+                          tab == 3 -> SharePage(ctx)
                           else -> SettingsPage(ctx, onSaved = { refresh() }, onAutoChange = { v -> auto = v })
                       }
                   }
@@ -1777,9 +1777,12 @@ jobs:
           }
 
           @Composable
-          fun SharePage() {
+          fun SharePage(ctx: android.content.Context) {
               var list by remember { mutableStateOf<List<ShareDevice>>(emptyList()) }
               var err by remember { mutableStateOf("") }
+              var tick by remember { mutableStateOf(0L) }
+              var placeMsg by remember { mutableStateOf("") }
+
               LaunchedEffect(Unit) {
                   while (true) {
                       try {
@@ -1788,48 +1791,167 @@ jobs:
                       } catch (e: Exception) {
                           err = e.message ?: "读不到"
                       }
+                      tick = System.currentTimeMillis()
                       delay(15000)
                   }
               }
-              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                  Spacer(Modifier.height(8.dp))
-                  if (list.isEmpty()) {
-                      CardBox {
-                          Text(if (err.isEmpty()) "还没有人共享位置" else err, color = SubText, fontSize = 12.sp)
-                          Spacer(Modifier.height(4.dp))
-                          Text("自己的位置每 90 秒传一次，对方在苹果端「动态」里就能看到", color = SubText, fontSize = 10.sp)
-                      }
-                  }
+
+              val mine = Settings.name
+              val others = list.filter { it.name != mine }
+              val rows = remember(list, tick) {
+                  val out = mutableListOf<Triple<Long, String, String>>()
                   list.forEach { d ->
-                      CardBox {
-                          Row(verticalAlignment = Alignment.CenterVertically) {
-                              Text(d.name, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-                                  modifier = Modifier.weight(1f))
-                              Text(agoText(d.updatedAt), color = SubText, fontSize = 10.sp)
-                          }
-                          Spacer(Modifier.height(3.dp))
-                          Text(
-                              if (d.place.isNotEmpty()) "在「" + d.place + "」"
-                              else if (d.lat != 0.0) "%.4f, %.4f".format(d.lat, d.lon)
-                              else "还没定位",
-                              color = if (d.place.isNotEmpty()) GreenC else SubText, fontSize = 12.sp
-                          )
-                          Text(
-                              if (d.using) "手机在用：" + d.currentApp else "手机没在用",
-                              color = SubText, fontSize = 10.sp
-                          )
-                          if (d.events.isNotEmpty()) {
-                              Spacer(Modifier.height(6.dp))
-                              d.events.take(6).forEach { e ->
-                                  Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
-                                      Text(e.title, color = Color.White, fontSize = 11.5.sp, modifier = Modifier.weight(1f))
-                                      Text(agoText(e.t), color = SubText, fontSize = 9.sp)
-                                  }
-                              }
+                      d.events.forEach { e ->
+                          if (d.name == mine) return@forEach
+                          out.add(Triple(e.t, e.title, d.name + " · " + (if (d.place.isEmpty()) e.detail else "在「" + d.place + "」")))
+                      }
+                  }
+                  Share.events.forEach { o ->
+                      val t = o.optLong("t")
+                      val title = o.optString("title")
+                      val detail = if (Share.placeName.isEmpty()) o.optString("detail") else "在「" + Share.placeName + "」"
+                      out.add(Triple(t, title, "我 · " + detail))
+                  }
+                  out.sortByDescending { it.first }
+                  out.take(40)
+              }
+
+              Column(
+                  Modifier.fillMaxSize().background(Color(0xFFF7F7F5)).verticalScroll(rememberScrollState())
+              ) {
+                  Spacer(Modifier.height(10.dp))
+
+                  // 黄色的「现在」大卡
+                  Column(
+                      Modifier.fillMaxWidth().padding(horizontal = 14.dp)
+                          .background(Color(0xFFF7C423), RoundedCornerShape(22.dp)).padding(16.dp)
+                  ) {
+                      Text("现在", color = Color(0x8C1A1A1C), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                      Text(
+                          if (Share.placeName.isNotEmpty()) "在「" + Share.placeName + "」" else "在外面跑",
+                          color = Color(0xFF1A1A1C), fontSize = 27.sp, fontWeight = FontWeight.Black
+                      )
+                      Text(
+                          if (Share.lat != 0.0) "定位正常 · 每 90 秒传一次" else "还没定位，等一会儿",
+                          color = Color(0x991A1A1C), fontSize = 10.sp
+                      )
+                      Spacer(Modifier.height(8.dp))
+                      Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                          listOf("位置每 90 秒写一次", if (others.isEmpty()) "还没有别人" else others.size.toString() + " 台设备在同步").forEach { t ->
+                              Text(t, color = Color(0xB31A1A1C), fontSize = 9.sp, fontWeight = FontWeight.Bold,
+                                  modifier = Modifier.background(Color(0x8CFFFFFF), RoundedCornerShape(999.dp))
+                                      .padding(horizontal = 8.dp, vertical = 4.dp))
                           }
                       }
                   }
-                  Spacer(Modifier.height(20.dp))
+
+                  // 设家 / 公司 / 站点
+                  Row(
+                      Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 9.dp),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                      listOf("家", "公司", "站点").forEach { nm ->
+                          Box(
+                              Modifier.weight(1f).background(Color.White, RoundedCornerShape(13.dp))
+                                  .clickable {
+                                      Share.load(ctx)
+                                      placeMsg = Share.putPlace(ctx, nm)
+                                  }.padding(vertical = 9.dp),
+                              contentAlignment = Alignment.Center
+                          ) {
+                              Text("设" + nm, color = Color(0xFF1A1A1C), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                          }
+                      }
+                  }
+                  if (placeMsg.isNotEmpty()) {
+                      Text(placeMsg, color = Color(0xFF8A6D00), fontSize = 10.sp,
+                          modifier = Modifier.padding(horizontal = 18.dp))
+                      Spacer(Modifier.height(6.dp))
+                  }
+
+                  if (rows.isEmpty()) {
+                      Column(
+                          Modifier.fillMaxWidth().padding(horizontal = 14.dp)
+                              .background(Color.White, RoundedCornerShape(18.dp)).padding(14.dp)
+                      ) {
+                          Text(if (err.isEmpty()) "还没有报备" else err, color = Color(0xFF1A1A1C), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                          Text("设好家 / 公司 / 站点，进出 200 米自动记一条", color = SubText, fontSize = 11.sp)
+                      }
+                  }
+
+                  rows.forEach { r ->
+                      SurfaceCard(
+                          title = r.second,
+                          detail = r.third,
+                          ago = agoText(r.first),
+                          hot = r.third.contains("在「")
+                      )
+                  }
+
+                  // 每台设备的状态
+                  others.forEach { d ->
+                      Row(
+                          Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
+                              .background(Color.White, RoundedCornerShape(16.dp)).padding(12.dp),
+                          verticalAlignment = Alignment.CenterVertically
+                      ) {
+                          Box(
+                              Modifier.size(9.dp).background(
+                                  if (System.currentTimeMillis() - d.updatedAt < 300000) GreenC else Color(0xFFB4B4BB),
+                                  RoundedCornerShape(999.dp)
+                              )
+                          )
+                          Spacer(Modifier.width(10.dp))
+                          Column(Modifier.weight(1f)) {
+                              Text(d.name, color = Color(0xFF1A1A1C), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                              Text(
+                                  (if (d.place.isEmpty()) "位置未知" else "在「" + d.place + "」") +
+                                      (if (d.using) " · 在用 " + d.currentApp else ""),
+                                  color = SubText, fontSize = 10.sp
+                              )
+                          }
+                          Text(agoText(d.updatedAt), color = SubText, fontSize = 9.sp)
+                      }
+                  }
+
+                  Spacer(Modifier.height(14.dp))
+                  Box(
+                      Modifier.fillMaxWidth().padding(horizontal = 14.dp)
+                          .background(Color(0xFFF7C423), RoundedCornerShape(16.dp))
+                          .clickable {
+                              ctx.startService(android.content.Intent(ctx, AdminService::class.java))
+                              placeMsg = "正在传一次位置…"
+                          }
+                          .padding(vertical = 12.dp),
+                      contentAlignment = Alignment.Center
+                  ) {
+                      Text("同步一下", color = Color(0xFF1A1A1C), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                  }
+                  Spacer(Modifier.height(24.dp))
+              }
+          }
+
+          @Composable
+          fun SurfaceCard(title: String, detail: String, ago: String, hot: Boolean) {
+              Row(
+                  Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
+                      .background(Color.White, RoundedCornerShape(18.dp)).padding(12.dp),
+                  verticalAlignment = Alignment.Top
+              ) {
+                  Box(
+                      Modifier.size(38.dp).background(
+                          if (hot) Color(0x298C6BEB) else Color(0xFFEDEDF0), RoundedCornerShape(11.dp)
+                      ),
+                      contentAlignment = Alignment.Center
+                  ) {
+                      Text(if (hot) "◎" else "▣", color = if (hot) Color(0xFF6B4FD6) else SubText, fontSize = 15.sp)
+                  }
+                  Spacer(Modifier.width(10.dp))
+                  Column(Modifier.weight(1f)) {
+                      Text(title, color = Color(0xFF1A1A1C), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                      Text(detail, color = SubText, fontSize = 10.sp)
+                  }
+                  Text(ago, color = SubText, fontSize = 9.sp)
               }
           }
 
