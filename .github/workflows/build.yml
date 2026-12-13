@@ -3327,34 +3327,6 @@ jobs:
               }
           }
 
-          struct Incentive: Identifiable, Codable, Equatable {
-              var id: String
-              var title: String
-              var kind: String        // orders / minutes / all
-              var shiftId: String
-              var target: Int
-              var reward: Int
-              var enabled: Bool
-
-              var detail: String {
-                  switch kind {
-                  case "orders":
-                      return "完成 " + String(target) + " 单"
-                  case "minutes":
-                      return "在线满 " + Self.timeText(target)
-                  default:
-                      return "四个班次全部在线达标"
-                  }
-              }
-
-              static func timeText(_ minutes: Int) -> String {
-                  let h = minutes / 60
-                  let m = minutes % 60
-                  if h == 0 { return String(m) + "分" }
-                  return String(h) + "时" + String(m) + "分"
-              }
-          }
-
           @MainActor
           final class ShiftStore: ObservableObject {
 
@@ -3371,23 +3343,6 @@ jobs:
                         targetMinutes: 90, targetOrders: 3)
               ]
 
-              static let defaultIncentives: [Incentive] = [
-                  Incentive(id: "i1", title: "午高峰冲单奖", kind: "orders", shiftId: "noon",
-                            target: 9, reward: 12, enabled: true),
-                  Incentive(id: "i2", title: "下午茶在线奖", kind: "minutes", shiftId: "tea1",
-                            target: 90, reward: 4, enabled: true),
-                  Incentive(id: "i3", title: "晚高峰冲单奖", kind: "orders", shiftId: "evening",
-                            target: 7, reward: 10, enabled: true),
-                  Incentive(id: "i4", title: "夜宵在线奖", kind: "minutes", shiftId: "night1",
-                            target: 90, reward: 6, enabled: true),
-                  Incentive(id: "i5", title: "四班全勤奖", kind: "all", shiftId: "",
-                            target: 4, reward: 20, enabled: true)
-              ]
-
-              @Published var incentives: [Incentive] = ShiftStore.loadIncentives() {
-                  didSet { saveIncentives() }
-              }
-
               @Published private(set) var orders: [String: Int] = [:]
               @Published private(set) var minutes: [String: Int] = [:]
 
@@ -3400,27 +3355,6 @@ jobs:
                   reload()
                   lastOrders = UserDefaults.standard.integer(forKey: "todayOrders")
                   lastTick = Date()
-              }
-
-              static func loadIncentives() -> [Incentive] {
-                  guard let data = UserDefaults.standard.data(forKey: "incentives_v2"),
-                        let list = try? JSONDecoder().decode([Incentive].self, from: data),
-                        !list.isEmpty else { return defaultIncentives }
-                  return list
-              }
-
-              private func saveIncentives() {
-                  if let data = try? JSONEncoder().encode(incentives) {
-                      UserDefaults.standard.set(data, forKey: "incentives_v2")
-                  }
-              }
-
-              var activeIncentives: [Incentive] { incentives.filter { $0.enabled } }
-
-              func updateIncentive(_ inc: Incentive) {
-                  if let i = incentives.firstIndex(where: { $0.id == inc.id }) {
-                      incentives[i] = inc
-                  }
               }
 
               func reload() {
@@ -3465,38 +3399,6 @@ jobs:
 
               func currentShiftId() -> String? {
                   shift(at: Date())?.id
-              }
-
-              /// 某个激励的（当前进度, 目标）
-              func progress(_ inc: Incentive) -> (Int, Int) {
-                  if inc.kind == "orders" {
-                      return (orders[inc.shiftId, default: 0], inc.target)
-                  }
-                  if inc.kind == "minutes" {
-                      return (minutes[inc.shiftId, default: 0], inc.target)
-                  }
-                  var done = 0
-                  for s in shifts {
-                      if minutes[s.id, default: 0] >= s.targetMinutes { done += 1 }
-                  }
-                  return (done, inc.target)
-              }
-
-              func isDone(_ inc: Incentive) -> Bool {
-                  let p = progress(inc)
-                  return p.0 >= p.1
-              }
-
-              var potentialReward: Int {
-                  activeIncentives.reduce(0) { $0 + $1.reward }
-              }
-
-              var earnedReward: Int {
-                  activeIncentives.reduce(0) { $0 + (isDone($1) ? $1.reward : 0) }
-              }
-
-              var doneCount: Int {
-                  activeIncentives.filter { isDone($0) }.count
               }
 
               func ordersOf(_ id: String) -> Int { orders[id, default: 0] }
@@ -3688,7 +3590,6 @@ jobs:
               @AppStorage("basePrice") private var basePrice: Double = 2.5
               @AppStorage("ordersPerHour") private var ordersPerHour: Double = 6
               @AppStorage("targetIncome") private var targetIncome: Double = 180
-              @State private var editingInc: Incentive?
 
               private var isWorking: Bool { manager.isRunning }
 
@@ -3698,12 +3599,10 @@ jobs:
                           VStack(spacing: 14) {
                               heroCard
                               shiftCard
-                              incentiveCard
                               planCard
                               orderCard
                               startCard
                               priceCard
-                              rateCard
                               statusCard
                               Text("只存这台手机上，不上传。")
                                   .font(.system(size: 11))
@@ -3828,68 +3727,6 @@ jobs:
                       }
                       BarLine(ratio: orderRatio, color: Color.orange)
                   }
-              }
-
-              private var incentiveCard: some View {
-                  DidaCard {
-                      VStack(alignment: .leading, spacing: 12) {
-                          HStack(spacing: 6) {
-                              CardTitle(text: "平台奖励")
-                              Spacer(minLength: 0)
-                              Text("达标 " + String(shifts.doneCount) + " / " + String(shifts.activeIncentives.count))
-                                  .font(.system(size: 10.5, weight: .semibold))
-                                  .foregroundStyle(Color(white: 0.55))
-                          }
-                          Text("金额按平台活动公示填，点一行可改门槛")
-                              .font(.system(size: 10.5))
-                              .foregroundStyle(Color(white: 0.6))
-
-                          ForEach(shifts.activeIncentives) { inc in
-                              Button {
-                                  editingInc = inc
-                              } label: {
-                                  incentiveRow(inc)
-                              }
-                              .buttonStyle(.plain)
-                          }
-                      }
-                  }
-                  .sheet(item: $editingInc) { inc in
-                      IncentiveEditor(inc: inc) { updated in
-                          shifts.updateIncentive(updated)
-                      }
-                  }
-              }
-
-              private func incentiveRow(_ inc: Incentive) -> some View {
-                  let p = shifts.progress(inc)
-                  let ratio = min(1.0, Double(p.0) / Double(max(1, p.1)))
-                  let done = p.0 >= p.1
-                  let left = inc.kind == "orders"
-                      ? "还差 " + String(max(0, p.1 - p.0)) + " 单"
-                      : "还差 " + Incentive.timeText(max(0, p.1 - p.0))
-                  return VStack(alignment: .leading, spacing: 6) {
-                      HStack(spacing: 6) {
-                          Text(inc.title)
-                              .font(.system(size: 13.5, weight: .bold))
-                              .foregroundStyle(didaInk)
-                          Spacer(minLength: 0)
-                          Text("¥" + String(inc.reward))
-                              .font(.system(size: 13, weight: .black))
-                              .foregroundStyle(done ? Color.orange : Color(white: 0.55))
-                      }
-                      BarLine(ratio: ratio, color: done ? Color.orange : didaInk.opacity(0.35))
-                      HStack(spacing: 6) {
-                          Text(inc.detail)
-                              .font(.system(size: 10.5))
-                              .foregroundStyle(Color(white: 0.55))
-                          Spacer(minLength: 0)
-                          Text(done ? "已达标，去平台领" : left)
-                              .font(.system(size: 10.5, weight: .bold))
-                              .foregroundStyle(done ? Color.orange : Color(white: 0.62))
-                      }
-                  }
-                  .padding(.vertical, 2)
               }
 
               private var planCard: some View {
@@ -4035,21 +3872,6 @@ jobs:
                           }
                           .padding(.vertical, 12)
                       }
-                  }
-              }
-
-              private var rateCard: some View {
-                  DidaCard {
-                      VStack(alignment: .leading, spacing: 6) {
-                          CardTitle(text: "单价倍率")
-                          Text("倍率只作用于「预计收入」，不影响每单单价。")
-                          Text("早高峰 7:00–10:30 ×1.35　午高峰 10:30–13:30 ×1.40")
-                          Text("下午茶 13:30–15:30 ×1.00　晚高峰 17:30–20:00 ×1.45")
-                          Text("夜宵 20:00–22:00 ×1.20")
-                          Text("其余时段 ×1.00；每单单价固定 = 起步价")
-                      }
-                      .font(.system(size: 12))
-                      .foregroundStyle(Color(white: 0.45))
                   }
               }
 
@@ -4272,56 +4094,6 @@ jobs:
 
           #Preview {
               ContentView()
-          }
-
-          // MARK: - 激励编辑
-
-          struct IncentiveEditor: View {
-              @State var inc: Incentive
-              var onSave: (Incentive) -> Void
-              @Environment(\.dismiss) private var dismiss
-
-              var body: some View {
-                  NavigationStack {
-                      Form {
-                          Section("活动名称") {
-                              TextField("名称", text: $inc.title)
-                          }
-                          Section("门槛") {
-                              Stepper(value: $inc.target, in: 1...300,
-                                      step: inc.kind == "orders" ? 1 : 15) {
-                                  Text(inc.detail)
-                                      .font(.system(size: 14))
-                              }
-                          }
-                          Section("奖励金额（按平台公示）") {
-                              Stepper(value: $inc.reward, in: 0...500, step: 1) {
-                                  Text("¥" + String(inc.reward))
-                                      .font(.system(size: 14, weight: .semibold))
-                              }
-                          }
-                          Section {
-                              Toggle("在跑单页显示", isOn: $inc.enabled)
-                          } footer: {
-                              Text("钱由平台发放，App 只负责盯进度。")
-                          }
-                      }
-                      .navigationTitle("编辑激励")
-                      .navigationBarTitleDisplayMode(.inline)
-                      .toolbar {
-                          ToolbarItem(placement: .cancellationAction) {
-                              Button("取消") { dismiss() }
-                          }
-                          ToolbarItem(placement: .confirmationAction) {
-                              Button("保存") {
-                                  onSave(inc)
-                                  dismiss()
-                              }
-                              .fontWeight(.bold)
-                          }
-                      }
-                  }
-              }
           }
           SWIFT_E
           mkdir -p $(dirname App/RiderIslandApp.swift)
