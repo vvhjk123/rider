@@ -1014,6 +1014,36 @@ jobs:
 
               var sortedWishes: [Wish] { wishes.sorted { $0.priority < $1.priority } }
 
+              /// 距下次账单还有几天（0 = 今天）
+              func daysUntil(_ day: Int) -> Int {
+                  let cal = Calendar.current
+                  let now = Date()
+                  let d = cal.component(.day, from: now)
+                  let dim = cal.range(of: .day, in: .month, for: now)?.count ?? 30
+                  var diff = day - d
+                  if diff < 0 { diff += dim }
+                  return diff
+              }
+
+              /// 某笔账单占每月固定开销的比例
+              func billShare(_ b: Bill) -> Double {
+                  monthlyBills > 0 ? b.amount / monthlyBills : 0
+              }
+
+              /// 池子填到第几个心愿（0-based），没有则 -1
+              var fillingIndex: Int {
+                  let list = sortedWishes
+                  var left = pool
+                  for (i, w) in list.enumerated() {
+                      if left < w.price { return i }
+                      left -= w.price
+                  }
+                  return -1
+              }
+
+              /// 今天已记的收入
+              var todayEarned: Double { log[Self.key(Date())] ?? 0 }
+
               /// 今天这笔钱怎么分
               func plan(forToday amount: Double) -> DayPlan {
                   var left = max(amount, 0)
@@ -1147,6 +1177,7 @@ jobs:
           //
           //  PlanView.swift
           //  开销计划：固定账单 + 心愿单 + 今天的钱怎么分
+          //  版式与跑单页一致：整页白底 + 白色圆角卡片
           //
 
           import SwiftUI
@@ -1162,140 +1193,19 @@ jobs:
               private var today: DayPlan { plan.plan(forToday: manager.earned) }
 
               var body: some View {
-                  Form {
-                      Section {
-                          HStack(alignment: .top, spacing: 16) {
-                              VStack(alignment: .leading, spacing: 2) {
-                                  Text("每月固定开销").font(.caption).foregroundStyle(.secondary)
-                                  Text("¥" + money0(plan.monthlyBills))
-                                      .font(.system(size: 26, weight: .heavy, design: .rounded))
-                                      .monospacedDigit()
-                                      .foregroundStyle(.primary)
-                                  Text("每天要留 ¥" + money1(plan.dailyBillShare))
-                                      .font(.caption)
-                                      .foregroundStyle(.secondary)
-                              }
-                              Spacer(minLength: 0)
-                              VStack(alignment: .trailing, spacing: 2) {
-                                  Text("可支配池").font(.caption).foregroundStyle(.secondary)
-                                  Text("¥" + money1(plan.pool))
-                                      .font(.system(size: 26, weight: .heavy, design: .rounded))
-                                      .monospacedDigit()
-                                      .foregroundStyle(.green)
-                                  Text("一天剩 ¥" + money1(plan.dailySurplus))
-                                      .font(.caption)
-                                      .foregroundStyle(.secondary)
-                              }
-                          }
-                      } header: {
-                          Text("总览")
+                  ScrollView {
+                      VStack(spacing: 14) {
+                          overviewCard
+                          todayCard
+                          billsCard
+                          wishesCard
+                          resetCard
                       }
-
-                      Section {
-                          AllocationBar(bills: today.bills, wish: today.wish, free: today.free)
-                              .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 6, trailing: 16))
-
-                          HStack(spacing: 6) {
-                              dot(.orange); Text("账单 ¥" + money1(today.bills))
-                              Spacer()
-                              dot(.blue); Text("心愿 ¥" + money1(today.wish))
-                              Spacer()
-                              dot(.green); Text("自由 ¥" + money1(today.free))
-                          }
-                          .font(.caption)
-                          .foregroundStyle(.secondary)
-
-                          if !today.wishName.isEmpty {
-                              Text("今天这笔钱，先扣房租水电那类份子钱，再给「\(today.wishName)」攒 ¥\(money1(today.wish))。")
-                                  .font(.footnote)
-                                  .foregroundStyle(.secondary)
-                          }
-                      } header: {
-                          Text("今天的 ¥\(money1(manager.earned)) 怎么分")
-                      } footer: {
-                          Text("顺序固定：先留出当月固定开销的日份子，再按优先级填心愿，剩下的才是能随便花的。")
-                              .font(.footnote)
-                      }
-
-                      Section {
-                          ForEach(plan.bills) { b in
-                              HStack {
-                                  VStack(alignment: .leading, spacing: 2) {
-                                      Text(b.name)
-                                      Text("每月 \(b.day) 号")
-                                          .font(.caption)
-                                          .foregroundStyle(.secondary)
-                                  }
-                                  Spacer(minLength: 0)
-                                  Text("¥" + money1(b.amount))
-                                      .monospacedDigit()
-                              }
-                          }
-                          .onDelete { plan.removeBill(at: $0) }
-
-                          Button {
-                              showAddBill = true
-                          } label: {
-                              Label("加一笔固定开销", systemImage: "plus.circle.fill")
-                          }
-                      } header: {
-                          Text("每月固定开销")
-                      } footer: {
-                          Text("房租、水电网、话费、还款、烟钱饭钱……粗略估算就行，按月填。")
-                              .font(.footnote)
-                      }
-
-                      Section {
-                          ForEach(plan.wishLines()) { line in
-                              VStack(alignment: .leading, spacing: 6) {
-                                  HStack {
-                                      Text(line.wish.name)
-                                      Spacer(minLength: 0)
-                                      Text("¥" + money1(line.got) + " / " + money1(line.wish.price))
-                                          .font(.caption)
-                                          .monospacedDigit()
-                                          .foregroundStyle(.secondary)
-                                  }
-                                  ProgressView(value: line.progress)
-                                      .tint(line.progress >= 1 ? .green : .blue)
-                                  Text(line.progress >= 1
-                                       ? "攒够了，可以下单了"
-                                       : "还差 ¥\(money1(line.remain))" + (line.daysLeft.map { " · 照这个速度约 \($0) 天" } ?? ""))
-                                      .font(.caption2)
-                                      .foregroundStyle(line.progress >= 1 ? .green : .secondary)
-                              }
-                              .padding(.vertical, 2)
-                          }
-                          .onDelete { idx in
-                              let ids = plan.wishLines().map { $0.id }
-                              var real = IndexSet()
-                              for i in idx { if i < ids.count, let k = plan.wishes.firstIndex(where: { $0.id == ids[i] }) { real.insert(k) } }
-                              plan.removeWish(at: real)
-                          }
-
-                          Button {
-                              showAddWish = true
-                          } label: {
-                              Label("想买点什么", systemImage: "plus.circle.fill")
-                          }
-                      } header: {
-                          Text("想买的东西")
-                      } footer: {
-                          Text("池子里的钱只会按顺序填最上面那个，买完自动填下一个。优先级按添加顺序排。")
-                              .font(.footnote)
-                      }
-
-                      Section {
-                          Button(role: .destructive) {
-                              plan.resetPool()
-                          } label: {
-                              Text("清空可支配池（重新开始攒）")
-                          }
-                      } footer: {
-                          Text("每天零点后，当天赚的钱减去日份子，剩下的自动进可支配池。没开 App 的那天不计。")
-                              .font(.footnote)
-                      }
+                      .padding(.horizontal, 16)
+                      .padding(.top, 6)
+                      .padding(.bottom, 20)
                   }
+                  .background(Color.white)
                   .navigationTitle("开销计划")
                   .navigationBarTitleDisplayMode(.inline)
                   .onAppear { plan.settle() }
@@ -1307,8 +1217,236 @@ jobs:
                   }
               }
 
-              private func dot(_ c: Color) -> some View {
-                  Circle().fill(c).frame(width: 7, height: 7)
+              // MARK: - 总览
+
+              private var overviewCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 12) {
+                          CardTitle(text: "总览")
+                          HStack(alignment: .top, spacing: 8) {
+                              kpi("每月固定", money0(plan.monthlyBills), Color(white: 0.35))
+                              kpi("每天要留", money1(plan.dailyBillShare), Color(white: 0.35))
+                              kpi("可支配池", money1(plan.pool), .green)
+                          }
+                          HStack(spacing: 6) {
+                              Image(systemName: "sun.max.fill")
+                                  .font(.system(size: 10))
+                                  .foregroundStyle(.orange)
+                              Text("按每天目标 ¥" + money0(plan.dailyTarget)
+                                   + " 算，一天能剩 ¥" + money1(plan.dailySurplus))
+                                  .font(.system(size: 10.5))
+                                  .foregroundStyle(Color(white: 0.55))
+                          }
+                      }
+                  }
+              }
+
+              private func kpi(_ title: String, _ value: String, _ color: Color) -> some View {
+                  VStack(alignment: .leading, spacing: 3) {
+                      Text(title)
+                          .font(.system(size: 10.5))
+                          .foregroundStyle(Color(white: 0.55))
+                      Text("¥" + value)
+                          .font(.system(size: 17, weight: .heavy))
+                          .monospacedDigit()
+                          .foregroundStyle(color)
+                          .lineLimit(1)
+                          .minimumScaleFactor(0.7)
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+
+              // MARK: - 今天怎么分
+
+              private var todayCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 10) {
+                          HStack(spacing: 6) {
+                              CardTitle(text: "今天的 ¥" + money1(manager.earned) + " 怎么分")
+                              Spacer(minLength: 0)
+                              Text(plan.monthlyBills > 0 ? "先账单，再心愿" : "先记几笔固定开销")
+                                  .font(.system(size: 10))
+                                  .foregroundStyle(Color(white: 0.6))
+                          }
+
+                          AllocationBar(bills: today.bills, wish: today.wish, free: today.free)
+
+                          HStack(spacing: 8) {
+                              legend(.orange, "账单", today.bills)
+                              legend(.blue, "心愿", today.wish)
+                              legend(.green, "自由", today.free)
+                          }
+
+                          if !today.wishName.isEmpty {
+                              Text("给「" + today.wishName + "」攒了 ¥" + money1(today.wish))
+                                  .font(.system(size: 10.5))
+                                  .foregroundStyle(Color(white: 0.55))
+                          }
+                      }
+                  }
+              }
+
+              private func legend(_ c: Color, _ name: String, _ v: Double) -> some View {
+                  HStack(spacing: 4) {
+                      Circle().fill(c).frame(width: 6, height: 6)
+                      Text(name + " ¥" + money1(v))
+                          .font(.system(size: 10))
+                          .foregroundStyle(Color(white: 0.5))
+                          .lineLimit(1)
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+
+              // MARK: - 固定开销
+
+              private var billsCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 10) {
+                          HStack(spacing: 6) {
+                              CardTitle(text: "每月固定开销")
+                              Spacer(minLength: 0)
+                              Button {
+                                  showAddBill = true
+                              } label: {
+                                  Image(systemName: "plus.circle.fill")
+                                      .font(.system(size: 18))
+                                      .foregroundStyle(didaInk.opacity(0.75))
+                              }
+                          }
+
+                          if plan.bills.isEmpty {
+                              Text("还没记。房租、水电网、话费、还款，按月付的都写进来。")
+                                  .font(.system(size: 11))
+                                  .foregroundStyle(Color(white: 0.6))
+                          } else {
+                              ForEach(plan.bills) { b in
+                                  billRow(b)
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private func billRow(_ b: Bill) -> some View {
+                  let d = plan.daysUntil(b.day)
+                  let soon = d <= 3
+                  let tint = soon ? Color.orange : Color(white: 0.55)
+                  return VStack(alignment: .leading, spacing: 5) {
+                      HStack(spacing: 6) {
+                          Text(b.name)
+                              .font(.system(size: 13.5, weight: .bold))
+                              .foregroundStyle(didaInk)
+                          Text(d == 0 ? "今天到期" : "还有 " + String(d) + " 天")
+                              .font(.system(size: 9.5, weight: .bold))
+                              .foregroundStyle(tint)
+                              .padding(.horizontal, 6)
+                              .padding(.vertical, 2)
+                              .background(tint.opacity(0.12), in: Capsule())
+                          Spacer(minLength: 0)
+                          Text("¥" + money1(b.amount))
+                              .font(.system(size: 13, weight: .heavy))
+                              .monospacedDigit()
+                              .foregroundStyle(didaInk)
+                      }
+                      HStack(spacing: 8) {
+                          BarLine(ratio: plan.billShare(b), color: Color(white: 0.35))
+                          Text("每月 " + String(b.day) + " 号")
+                              .font(.system(size: 9.5))
+                              .foregroundStyle(Color(white: 0.58))
+                      }
+                  }
+                  .padding(.vertical, 3)
+                  .contextMenu {
+                      Button(role: .destructive) {
+                          if let i = plan.bills.firstIndex(where: { $0.id == b.id }) {
+                              plan.removeBill(at: IndexSet(integer: i))
+                          }
+                      } label: {
+                          Label("删除这笔", systemImage: "trash")
+                      }
+                  }
+              }
+
+              // MARK: - 心愿
+
+              private var wishesCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 10) {
+                          HStack(spacing: 6) {
+                              CardTitle(text: "想买的东西")
+                              Spacer(minLength: 0)
+                              Button {
+                                  showAddWish = true
+                              } label: {
+                                  Image(systemName: "plus.circle.fill")
+                                      .font(.system(size: 18))
+                                      .foregroundStyle(didaInk.opacity(0.75))
+                              }
+                          }
+
+                          if plan.wishes.isEmpty {
+                              Text("加一个想买的大件，池子里的钱会按顺序自动往里填。")
+                                  .font(.system(size: 11))
+                                  .foregroundStyle(Color(white: 0.6))
+                          } else {
+                              ForEach(plan.wishLines()) { line in
+                                  wishRow(line)
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private func wishRow(_ line: WishLine) -> some View {
+                  let done = line.progress >= 1
+                  return VStack(alignment: .leading, spacing: 5) {
+                      HStack(spacing: 6) {
+                          Text(line.wish.name)
+                              .font(.system(size: 13.5, weight: .bold))
+                              .foregroundStyle(didaInk)
+                          Spacer(minLength: 0)
+                          Text("¥" + money1(line.got) + " / " + money1(line.wish.price))
+                              .font(.system(size: 11, weight: .semibold))
+                              .monospacedDigit()
+                              .foregroundStyle(Color(white: 0.55))
+                      }
+                      BarLine(ratio: line.progress, color: done ? .green : .blue)
+                      Text(done
+                           ? "攒够了，可以下单"
+                           : "还差 ¥" + money1(line.remain)
+                             + (line.daysLeft.map { " · 照这个速度约 " + String($0) + " 天" } ?? ""))
+                          .font(.system(size: 10))
+                          .foregroundStyle(done ? Color.green : Color(white: 0.58))
+                  }
+                  .padding(.vertical, 3)
+                  .contextMenu {
+                      Button(role: .destructive) {
+                          if let i = plan.wishes.firstIndex(where: { $0.id == line.wish.id }) {
+                              plan.removeWish(at: IndexSet(integer: i))
+                          }
+                      } label: {
+                          Label("删掉这个心愿", systemImage: "trash")
+                      }
+                  }
+              }
+
+              // MARK: - 重置
+
+              private var resetCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 8) {
+                          Text("每天零点后，当天赚的钱扣掉日份子，剩下的进可支配池；没开 App 的那天不算。")
+                              .font(.system(size: 10))
+                              .foregroundStyle(Color(white: 0.6))
+                          Button {
+                              plan.resetPool()
+                          } label: {
+                              Text("清空可支配池，重新开始攒")
+                                  .font(.system(size: 12, weight: .bold))
+                                  .foregroundStyle(Color(red: 0.8, green: 0.28, blue: 0.22))
+                          }
+                      }
+                  }
               }
 
               private func money0(_ v: Double) -> String { String(format: "%.0f", v) }
@@ -1326,11 +1464,11 @@ jobs:
                       let total = max(bills + wish + free, 0.001)
                       HStack(spacing: 2) {
                           RoundedRectangle(cornerRadius: 4).fill(Color.orange)
-                              .frame(width: max(geo.size.width * bills / total, bills > 0 ? 3 : 0))
+                              .frame(width: geo.size.width * bills / total)
                           RoundedRectangle(cornerRadius: 4).fill(Color.blue)
-                              .frame(width: max(geo.size.width * wish / total, wish > 0 ? 3 : 0))
+                              .frame(width: geo.size.width * wish / total)
                           RoundedRectangle(cornerRadius: 4).fill(Color.green)
-                              .frame(width: max(geo.size.width * free / total, free > 0 ? 3 : 0))
+                              .frame(width: geo.size.width * free / total)
                       }
                   }
                   .frame(height: 12)
@@ -3734,33 +3872,55 @@ jobs:
                       PlanView()
                   } label: {
                       DidaCard {
-                          HStack(spacing: 12) {
-                              ZStack {
-                                  RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                      .fill(Color.orange.opacity(0.14))
-                                      .frame(width: 44, height: 44)
-                                  Image(systemName: "chart.pie.fill")
-                                      .font(.system(size: 18, weight: .bold))
-                                      .foregroundStyle(Color.orange)
+                          VStack(alignment: .leading, spacing: 10) {
+                              HStack(spacing: 12) {
+                                  ZStack {
+                                      RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                          .fill(Color.orange.opacity(0.14))
+                                          .frame(width: 40, height: 40)
+                                      Image(systemName: "chart.pie.fill")
+                                          .font(.system(size: 16, weight: .bold))
+                                          .foregroundStyle(Color.orange)
+                                  }
+                                  VStack(alignment: .leading, spacing: 3) {
+                                      Text("开销计划")
+                                          .font(.system(size: 15, weight: .bold))
+                                          .foregroundStyle(didaInk)
+                                      Text("每月固定 ¥" + String(format: "%.0f", plan.monthlyBills)
+                                           + " · 池子 ¥" + String(format: "%.1f", plan.pool))
+                                          .font(.system(size: 11))
+                                          .foregroundStyle(Color(white: 0.48))
+                                  }
+                                  Spacer(minLength: 0)
+                                  Image(systemName: "chevron.right")
+                                      .font(.system(size: 12, weight: .bold))
+                                      .foregroundStyle(Color(white: 0.72))
                               }
-                              VStack(alignment: .leading, spacing: 3) {
-                                  Text("开销计划")
-                                      .font(.system(size: 15, weight: .bold))
-                                      .foregroundStyle(didaInk)
-                                  Text("每月固定 ¥" + String(format: "%.0f", plan.monthlyBills)
-                                       + " · 可支配池 ¥" + String(format: "%.1f", plan.pool))
-                                      .font(.system(size: 11))
-                                      .foregroundStyle(Color(white: 0.48))
+                              AllocationBar(bills: todayPlan.bills, wish: todayPlan.wish, free: todayPlan.free)
+                              HStack(spacing: 6) {
+                                  Text("今天：账单 ¥" + String(format: "%.1f", todayPlan.bills)
+                                       + " · 心愿 ¥" + String(format: "%.1f", todayPlan.wish)
+                                       + " · 自由 ¥" + String(format: "%.1f", todayPlan.free))
+                                      .font(.system(size: 10))
+                                      .foregroundStyle(Color(white: 0.58))
+                                  Spacer(minLength: 0)
+                                  if let w = nextWish {
+                                      Text(w.wish.name + " " + String(format: "%.0f", w.progress * 100) + "%")
+                                          .font(.system(size: 10, weight: .bold))
+                                          .foregroundStyle(Color(white: 0.45))
+                                  }
                               }
-                              Spacer(minLength: 0)
-                              Image(systemName: "chevron.right")
-                                  .font(.system(size: 12, weight: .bold))
-                                  .foregroundStyle(Color(white: 0.72))
                           }
                           .padding(.vertical, 2)
                       }
                   }
                   .buttonStyle(.plain)
+              }
+
+              private var todayPlan: DayPlan { plan.plan(forToday: manager.earned) }
+
+              private var nextWish: WishLine? {
+                  plan.wishLines().first { $0.progress < 1 }
               }
 
               private var orderCard: some View {
@@ -5438,6 +5598,36 @@ jobs:
 
               var sortedWishes: [Wish] { wishes.sorted { $0.priority < $1.priority } }
 
+              /// 距下次账单还有几天（0 = 今天）
+              func daysUntil(_ day: Int) -> Int {
+                  let cal = Calendar.current
+                  let now = Date()
+                  let d = cal.component(.day, from: now)
+                  let dim = cal.range(of: .day, in: .month, for: now)?.count ?? 30
+                  var diff = day - d
+                  if diff < 0 { diff += dim }
+                  return diff
+              }
+
+              /// 某笔账单占每月固定开销的比例
+              func billShare(_ b: Bill) -> Double {
+                  monthlyBills > 0 ? b.amount / monthlyBills : 0
+              }
+
+              /// 池子填到第几个心愿（0-based），没有则 -1
+              var fillingIndex: Int {
+                  let list = sortedWishes
+                  var left = pool
+                  for (i, w) in list.enumerated() {
+                      if left < w.price { return i }
+                      left -= w.price
+                  }
+                  return -1
+              }
+
+              /// 今天已记的收入
+              var todayEarned: Double { log[Self.key(Date())] ?? 0 }
+
               /// 今天这笔钱怎么分
               func plan(forToday amount: Double) -> DayPlan {
                   var left = max(amount, 0)
@@ -5571,6 +5761,7 @@ jobs:
           //
           //  PlanView.swift
           //  开销计划：固定账单 + 心愿单 + 今天的钱怎么分
+          //  版式与跑单页一致：整页白底 + 白色圆角卡片
           //
 
           import SwiftUI
@@ -5586,140 +5777,19 @@ jobs:
               private var today: DayPlan { plan.plan(forToday: manager.earned) }
 
               var body: some View {
-                  Form {
-                      Section {
-                          HStack(alignment: .top, spacing: 16) {
-                              VStack(alignment: .leading, spacing: 2) {
-                                  Text("每月固定开销").font(.caption).foregroundStyle(.secondary)
-                                  Text("¥" + money0(plan.monthlyBills))
-                                      .font(.system(size: 26, weight: .heavy, design: .rounded))
-                                      .monospacedDigit()
-                                      .foregroundStyle(.primary)
-                                  Text("每天要留 ¥" + money1(plan.dailyBillShare))
-                                      .font(.caption)
-                                      .foregroundStyle(.secondary)
-                              }
-                              Spacer(minLength: 0)
-                              VStack(alignment: .trailing, spacing: 2) {
-                                  Text("可支配池").font(.caption).foregroundStyle(.secondary)
-                                  Text("¥" + money1(plan.pool))
-                                      .font(.system(size: 26, weight: .heavy, design: .rounded))
-                                      .monospacedDigit()
-                                      .foregroundStyle(.green)
-                                  Text("一天剩 ¥" + money1(plan.dailySurplus))
-                                      .font(.caption)
-                                      .foregroundStyle(.secondary)
-                              }
-                          }
-                      } header: {
-                          Text("总览")
+                  ScrollView {
+                      VStack(spacing: 14) {
+                          overviewCard
+                          todayCard
+                          billsCard
+                          wishesCard
+                          resetCard
                       }
-
-                      Section {
-                          AllocationBar(bills: today.bills, wish: today.wish, free: today.free)
-                              .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 6, trailing: 16))
-
-                          HStack(spacing: 6) {
-                              dot(.orange); Text("账单 ¥" + money1(today.bills))
-                              Spacer()
-                              dot(.blue); Text("心愿 ¥" + money1(today.wish))
-                              Spacer()
-                              dot(.green); Text("自由 ¥" + money1(today.free))
-                          }
-                          .font(.caption)
-                          .foregroundStyle(.secondary)
-
-                          if !today.wishName.isEmpty {
-                              Text("今天这笔钱，先扣房租水电那类份子钱，再给「\(today.wishName)」攒 ¥\(money1(today.wish))。")
-                                  .font(.footnote)
-                                  .foregroundStyle(.secondary)
-                          }
-                      } header: {
-                          Text("今天的 ¥\(money1(manager.earned)) 怎么分")
-                      } footer: {
-                          Text("顺序固定：先留出当月固定开销的日份子，再按优先级填心愿，剩下的才是能随便花的。")
-                              .font(.footnote)
-                      }
-
-                      Section {
-                          ForEach(plan.bills) { b in
-                              HStack {
-                                  VStack(alignment: .leading, spacing: 2) {
-                                      Text(b.name)
-                                      Text("每月 \(b.day) 号")
-                                          .font(.caption)
-                                          .foregroundStyle(.secondary)
-                                  }
-                                  Spacer(minLength: 0)
-                                  Text("¥" + money1(b.amount))
-                                      .monospacedDigit()
-                              }
-                          }
-                          .onDelete { plan.removeBill(at: $0) }
-
-                          Button {
-                              showAddBill = true
-                          } label: {
-                              Label("加一笔固定开销", systemImage: "plus.circle.fill")
-                          }
-                      } header: {
-                          Text("每月固定开销")
-                      } footer: {
-                          Text("房租、水电网、话费、还款、烟钱饭钱……粗略估算就行，按月填。")
-                              .font(.footnote)
-                      }
-
-                      Section {
-                          ForEach(plan.wishLines()) { line in
-                              VStack(alignment: .leading, spacing: 6) {
-                                  HStack {
-                                      Text(line.wish.name)
-                                      Spacer(minLength: 0)
-                                      Text("¥" + money1(line.got) + " / " + money1(line.wish.price))
-                                          .font(.caption)
-                                          .monospacedDigit()
-                                          .foregroundStyle(.secondary)
-                                  }
-                                  ProgressView(value: line.progress)
-                                      .tint(line.progress >= 1 ? .green : .blue)
-                                  Text(line.progress >= 1
-                                       ? "攒够了，可以下单了"
-                                       : "还差 ¥\(money1(line.remain))" + (line.daysLeft.map { " · 照这个速度约 \($0) 天" } ?? ""))
-                                      .font(.caption2)
-                                      .foregroundStyle(line.progress >= 1 ? .green : .secondary)
-                              }
-                              .padding(.vertical, 2)
-                          }
-                          .onDelete { idx in
-                              let ids = plan.wishLines().map { $0.id }
-                              var real = IndexSet()
-                              for i in idx { if i < ids.count, let k = plan.wishes.firstIndex(where: { $0.id == ids[i] }) { real.insert(k) } }
-                              plan.removeWish(at: real)
-                          }
-
-                          Button {
-                              showAddWish = true
-                          } label: {
-                              Label("想买点什么", systemImage: "plus.circle.fill")
-                          }
-                      } header: {
-                          Text("想买的东西")
-                      } footer: {
-                          Text("池子里的钱只会按顺序填最上面那个，买完自动填下一个。优先级按添加顺序排。")
-                              .font(.footnote)
-                      }
-
-                      Section {
-                          Button(role: .destructive) {
-                              plan.resetPool()
-                          } label: {
-                              Text("清空可支配池（重新开始攒）")
-                          }
-                      } footer: {
-                          Text("每天零点后，当天赚的钱减去日份子，剩下的自动进可支配池。没开 App 的那天不计。")
-                              .font(.footnote)
-                      }
+                      .padding(.horizontal, 16)
+                      .padding(.top, 6)
+                      .padding(.bottom, 20)
                   }
+                  .background(Color.white)
                   .navigationTitle("开销计划")
                   .navigationBarTitleDisplayMode(.inline)
                   .onAppear { plan.settle() }
@@ -5731,8 +5801,236 @@ jobs:
                   }
               }
 
-              private func dot(_ c: Color) -> some View {
-                  Circle().fill(c).frame(width: 7, height: 7)
+              // MARK: - 总览
+
+              private var overviewCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 12) {
+                          CardTitle(text: "总览")
+                          HStack(alignment: .top, spacing: 8) {
+                              kpi("每月固定", money0(plan.monthlyBills), Color(white: 0.35))
+                              kpi("每天要留", money1(plan.dailyBillShare), Color(white: 0.35))
+                              kpi("可支配池", money1(plan.pool), .green)
+                          }
+                          HStack(spacing: 6) {
+                              Image(systemName: "sun.max.fill")
+                                  .font(.system(size: 10))
+                                  .foregroundStyle(.orange)
+                              Text("按每天目标 ¥" + money0(plan.dailyTarget)
+                                   + " 算，一天能剩 ¥" + money1(plan.dailySurplus))
+                                  .font(.system(size: 10.5))
+                                  .foregroundStyle(Color(white: 0.55))
+                          }
+                      }
+                  }
+              }
+
+              private func kpi(_ title: String, _ value: String, _ color: Color) -> some View {
+                  VStack(alignment: .leading, spacing: 3) {
+                      Text(title)
+                          .font(.system(size: 10.5))
+                          .foregroundStyle(Color(white: 0.55))
+                      Text("¥" + value)
+                          .font(.system(size: 17, weight: .heavy))
+                          .monospacedDigit()
+                          .foregroundStyle(color)
+                          .lineLimit(1)
+                          .minimumScaleFactor(0.7)
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+
+              // MARK: - 今天怎么分
+
+              private var todayCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 10) {
+                          HStack(spacing: 6) {
+                              CardTitle(text: "今天的 ¥" + money1(manager.earned) + " 怎么分")
+                              Spacer(minLength: 0)
+                              Text(plan.monthlyBills > 0 ? "先账单，再心愿" : "先记几笔固定开销")
+                                  .font(.system(size: 10))
+                                  .foregroundStyle(Color(white: 0.6))
+                          }
+
+                          AllocationBar(bills: today.bills, wish: today.wish, free: today.free)
+
+                          HStack(spacing: 8) {
+                              legend(.orange, "账单", today.bills)
+                              legend(.blue, "心愿", today.wish)
+                              legend(.green, "自由", today.free)
+                          }
+
+                          if !today.wishName.isEmpty {
+                              Text("给「" + today.wishName + "」攒了 ¥" + money1(today.wish))
+                                  .font(.system(size: 10.5))
+                                  .foregroundStyle(Color(white: 0.55))
+                          }
+                      }
+                  }
+              }
+
+              private func legend(_ c: Color, _ name: String, _ v: Double) -> some View {
+                  HStack(spacing: 4) {
+                      Circle().fill(c).frame(width: 6, height: 6)
+                      Text(name + " ¥" + money1(v))
+                          .font(.system(size: 10))
+                          .foregroundStyle(Color(white: 0.5))
+                          .lineLimit(1)
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+
+              // MARK: - 固定开销
+
+              private var billsCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 10) {
+                          HStack(spacing: 6) {
+                              CardTitle(text: "每月固定开销")
+                              Spacer(minLength: 0)
+                              Button {
+                                  showAddBill = true
+                              } label: {
+                                  Image(systemName: "plus.circle.fill")
+                                      .font(.system(size: 18))
+                                      .foregroundStyle(didaInk.opacity(0.75))
+                              }
+                          }
+
+                          if plan.bills.isEmpty {
+                              Text("还没记。房租、水电网、话费、还款，按月付的都写进来。")
+                                  .font(.system(size: 11))
+                                  .foregroundStyle(Color(white: 0.6))
+                          } else {
+                              ForEach(plan.bills) { b in
+                                  billRow(b)
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private func billRow(_ b: Bill) -> some View {
+                  let d = plan.daysUntil(b.day)
+                  let soon = d <= 3
+                  let tint = soon ? Color.orange : Color(white: 0.55)
+                  return VStack(alignment: .leading, spacing: 5) {
+                      HStack(spacing: 6) {
+                          Text(b.name)
+                              .font(.system(size: 13.5, weight: .bold))
+                              .foregroundStyle(didaInk)
+                          Text(d == 0 ? "今天到期" : "还有 " + String(d) + " 天")
+                              .font(.system(size: 9.5, weight: .bold))
+                              .foregroundStyle(tint)
+                              .padding(.horizontal, 6)
+                              .padding(.vertical, 2)
+                              .background(tint.opacity(0.12), in: Capsule())
+                          Spacer(minLength: 0)
+                          Text("¥" + money1(b.amount))
+                              .font(.system(size: 13, weight: .heavy))
+                              .monospacedDigit()
+                              .foregroundStyle(didaInk)
+                      }
+                      HStack(spacing: 8) {
+                          BarLine(ratio: plan.billShare(b), color: Color(white: 0.35))
+                          Text("每月 " + String(b.day) + " 号")
+                              .font(.system(size: 9.5))
+                              .foregroundStyle(Color(white: 0.58))
+                      }
+                  }
+                  .padding(.vertical, 3)
+                  .contextMenu {
+                      Button(role: .destructive) {
+                          if let i = plan.bills.firstIndex(where: { $0.id == b.id }) {
+                              plan.removeBill(at: IndexSet(integer: i))
+                          }
+                      } label: {
+                          Label("删除这笔", systemImage: "trash")
+                      }
+                  }
+              }
+
+              // MARK: - 心愿
+
+              private var wishesCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 10) {
+                          HStack(spacing: 6) {
+                              CardTitle(text: "想买的东西")
+                              Spacer(minLength: 0)
+                              Button {
+                                  showAddWish = true
+                              } label: {
+                                  Image(systemName: "plus.circle.fill")
+                                      .font(.system(size: 18))
+                                      .foregroundStyle(didaInk.opacity(0.75))
+                              }
+                          }
+
+                          if plan.wishes.isEmpty {
+                              Text("加一个想买的大件，池子里的钱会按顺序自动往里填。")
+                                  .font(.system(size: 11))
+                                  .foregroundStyle(Color(white: 0.6))
+                          } else {
+                              ForEach(plan.wishLines()) { line in
+                                  wishRow(line)
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private func wishRow(_ line: WishLine) -> some View {
+                  let done = line.progress >= 1
+                  return VStack(alignment: .leading, spacing: 5) {
+                      HStack(spacing: 6) {
+                          Text(line.wish.name)
+                              .font(.system(size: 13.5, weight: .bold))
+                              .foregroundStyle(didaInk)
+                          Spacer(minLength: 0)
+                          Text("¥" + money1(line.got) + " / " + money1(line.wish.price))
+                              .font(.system(size: 11, weight: .semibold))
+                              .monospacedDigit()
+                              .foregroundStyle(Color(white: 0.55))
+                      }
+                      BarLine(ratio: line.progress, color: done ? .green : .blue)
+                      Text(done
+                           ? "攒够了，可以下单"
+                           : "还差 ¥" + money1(line.remain)
+                             + (line.daysLeft.map { " · 照这个速度约 " + String($0) + " 天" } ?? ""))
+                          .font(.system(size: 10))
+                          .foregroundStyle(done ? Color.green : Color(white: 0.58))
+                  }
+                  .padding(.vertical, 3)
+                  .contextMenu {
+                      Button(role: .destructive) {
+                          if let i = plan.wishes.firstIndex(where: { $0.id == line.wish.id }) {
+                              plan.removeWish(at: IndexSet(integer: i))
+                          }
+                      } label: {
+                          Label("删掉这个心愿", systemImage: "trash")
+                      }
+                  }
+              }
+
+              // MARK: - 重置
+
+              private var resetCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 8) {
+                          Text("每天零点后，当天赚的钱扣掉日份子，剩下的进可支配池；没开 App 的那天不算。")
+                              .font(.system(size: 10))
+                              .foregroundStyle(Color(white: 0.6))
+                          Button {
+                              plan.resetPool()
+                          } label: {
+                              Text("清空可支配池，重新开始攒")
+                                  .font(.system(size: 12, weight: .bold))
+                                  .foregroundStyle(Color(red: 0.8, green: 0.28, blue: 0.22))
+                          }
+                      }
+                  }
               }
 
               private func money0(_ v: Double) -> String { String(format: "%.0f", v) }
@@ -5750,11 +6048,11 @@ jobs:
                       let total = max(bills + wish + free, 0.001)
                       HStack(spacing: 2) {
                           RoundedRectangle(cornerRadius: 4).fill(Color.orange)
-                              .frame(width: max(geo.size.width * bills / total, bills > 0 ? 3 : 0))
+                              .frame(width: geo.size.width * bills / total)
                           RoundedRectangle(cornerRadius: 4).fill(Color.blue)
-                              .frame(width: max(geo.size.width * wish / total, wish > 0 ? 3 : 0))
+                              .frame(width: geo.size.width * wish / total)
                           RoundedRectangle(cornerRadius: 4).fill(Color.green)
-                              .frame(width: max(geo.size.width * free / total, free > 0 ? 3 : 0))
+                              .frame(width: geo.size.width * free / total)
                       }
                   }
                   .frame(height: 12)
@@ -8158,33 +8456,55 @@ jobs:
                       PlanView()
                   } label: {
                       DidaCard {
-                          HStack(spacing: 12) {
-                              ZStack {
-                                  RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                      .fill(Color.orange.opacity(0.14))
-                                      .frame(width: 44, height: 44)
-                                  Image(systemName: "chart.pie.fill")
-                                      .font(.system(size: 18, weight: .bold))
-                                      .foregroundStyle(Color.orange)
+                          VStack(alignment: .leading, spacing: 10) {
+                              HStack(spacing: 12) {
+                                  ZStack {
+                                      RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                          .fill(Color.orange.opacity(0.14))
+                                          .frame(width: 40, height: 40)
+                                      Image(systemName: "chart.pie.fill")
+                                          .font(.system(size: 16, weight: .bold))
+                                          .foregroundStyle(Color.orange)
+                                  }
+                                  VStack(alignment: .leading, spacing: 3) {
+                                      Text("开销计划")
+                                          .font(.system(size: 15, weight: .bold))
+                                          .foregroundStyle(didaInk)
+                                      Text("每月固定 ¥" + String(format: "%.0f", plan.monthlyBills)
+                                           + " · 池子 ¥" + String(format: "%.1f", plan.pool))
+                                          .font(.system(size: 11))
+                                          .foregroundStyle(Color(white: 0.48))
+                                  }
+                                  Spacer(minLength: 0)
+                                  Image(systemName: "chevron.right")
+                                      .font(.system(size: 12, weight: .bold))
+                                      .foregroundStyle(Color(white: 0.72))
                               }
-                              VStack(alignment: .leading, spacing: 3) {
-                                  Text("开销计划")
-                                      .font(.system(size: 15, weight: .bold))
-                                      .foregroundStyle(didaInk)
-                                  Text("每月固定 ¥" + String(format: "%.0f", plan.monthlyBills)
-                                       + " · 可支配池 ¥" + String(format: "%.1f", plan.pool))
-                                      .font(.system(size: 11))
-                                      .foregroundStyle(Color(white: 0.48))
+                              AllocationBar(bills: todayPlan.bills, wish: todayPlan.wish, free: todayPlan.free)
+                              HStack(spacing: 6) {
+                                  Text("今天：账单 ¥" + String(format: "%.1f", todayPlan.bills)
+                                       + " · 心愿 ¥" + String(format: "%.1f", todayPlan.wish)
+                                       + " · 自由 ¥" + String(format: "%.1f", todayPlan.free))
+                                      .font(.system(size: 10))
+                                      .foregroundStyle(Color(white: 0.58))
+                                  Spacer(minLength: 0)
+                                  if let w = nextWish {
+                                      Text(w.wish.name + " " + String(format: "%.0f", w.progress * 100) + "%")
+                                          .font(.system(size: 10, weight: .bold))
+                                          .foregroundStyle(Color(white: 0.45))
+                                  }
                               }
-                              Spacer(minLength: 0)
-                              Image(systemName: "chevron.right")
-                                  .font(.system(size: 12, weight: .bold))
-                                  .foregroundStyle(Color(white: 0.72))
                           }
                           .padding(.vertical, 2)
                       }
                   }
                   .buttonStyle(.plain)
+              }
+
+              private var todayPlan: DayPlan { plan.plan(forToday: manager.earned) }
+
+              private var nextWish: WishLine? {
+                  plan.wishLines().first { $0.progress < 1 }
               }
 
               private var orderCard: some View {
