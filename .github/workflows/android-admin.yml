@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 7
-                  versionName "1.6"
+                  versionCode 8
+                  versionName "1.7"
               }
 
               buildTypes {
@@ -96,13 +96,18 @@ jobs:
           A_APP
           cat > app/src/main/AndroidManifest.xml <<'A_MANIFEST'
           <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
 
               <uses-permission android:name="android.permission.INTERNET" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+                  tools:ignore="ProtectedPermissions" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+                  tools:ignore="QueryAllPackagesPermission" />
 
               <application
                   android:allowBackup="true"
@@ -148,6 +153,8 @@ jobs:
               var token: String = ""
               var repo: String = DEFAULT_REPO
               var auto: Boolean = true
+              /** 本机监测上报用的名字 */
+              var name: String = ""
 
               private var ctx: Context? = null
 
@@ -157,6 +164,8 @@ jobs:
                   token = sp.getString("token", "") ?: ""
                   repo = sp.getString("repo", DEFAULT_REPO) ?: DEFAULT_REPO
                   auto = sp.getBoolean("auto", true)
+                  name = sp.getString("name", "") ?: ""
+                  if (name.isEmpty()) name = android.os.Build.MODEL.replace(" ", "")
                   val saved = sp.getString("names", "") ?: ""
                   val list = saved.split("\n").filter { it.endsWith(".json") }
                   if (list.isNotEmpty()) Api.names = list.toMutableList()
@@ -174,6 +183,11 @@ jobs:
               fun setAuto(c: Context, v: Boolean) {
                   auto = v
                   c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit().putBoolean("auto", v).apply()
+              }
+
+              fun saveName(c: Context, v: String) {
+                  name = v.trim().ifEmpty { android.os.Build.MODEL.replace(" ", "") }
+                  c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit().putString("name", name).apply()
               }
 
               fun saveToken(c: Context, t: String) {
@@ -403,6 +417,36 @@ jobs:
                   )
               }
 
+              /** 把本机今天的手机使用情况写进 usage/<设备名>.json，苹果端读这个 */
+              suspend fun uploadUsage(): String = withContext(Dispatchers.IO) {
+                  val nm = Settings.name.ifEmpty { "安卓" }
+                  val path = "usage/" + java.net.URLEncoder.encode(nm, "UTF-8").replace("+", "%20") + ".json"
+                  val url = "https://api.github.com/repos/$repo/contents/$path"
+                  var sha = ""
+                  try {
+                      val gc = http(url, auth = true)
+                      val t = body(gc)
+                      if (gc.responseCode == 200) sha = JSONObject(t).optString("sha")
+                  } catch (_: Exception) {
+                  }
+                  if (token.isEmpty()) return@withContext "要回传得在设置里填 token"
+                  val payload = JSONObject()
+                  payload.put("message", "手机使用上报：" + nm)
+                  payload.put("content", Base64.encodeToString(Usage.toJson().toString(2).toByteArray(), Base64.NO_WRAP))
+                  if (sha.isNotEmpty()) payload.put("sha", sha)
+                  try {
+                      val pc = http(url, "PUT", auth = true)
+                      pc.doOutput = true
+                      pc.setRequestProperty("Content-Type", "application/json")
+                      pc.outputStream.write(payload.toString().toByteArray())
+                      val code = pc.responseCode
+                      val b = body(pc)
+                      if (code in 200..299) "已回传 · " + nm else "回传失败 HTTP $code " + b.take(60)
+                  } catch (e: Exception) {
+                      "回传失败：" + (e.message ?: "网络不通")
+                  }
+              }
+
               /** 批准或驳回某个骑手的请假（写操作，必须 token） */
               suspend fun approve(file: String, approved: Boolean, note: String): String = withContext(Dispatchers.IO) {
                   if (token.isEmpty()) return@withContext "批请假要先在「设置」里填一次 token"
@@ -445,6 +489,197 @@ jobs:
               var busy: Boolean = false
           }
           K_FEED
+          cat > app/src/main/java/com/example/didaadmin/Usage.kt <<'K_USAGE'
+          package com.example.didaadmin
+
+          import android.app.AppOpsManager
+          import android.app.KeyguardManager
+          import android.app.usage.UsageEvents
+          import android.app.usage.UsageStatsManager
+          import android.content.Context
+          import android.os.PowerManager
+          import android.os.Process
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          data class AppUse(val pkg: String, var app: String, var seconds: Long, var opens: Int)
+
+          /** 今天这台手机在干什么：谁在前台、亮了多久、每个应用用了多久 */
+          object Usage {
+
+              var day: String = ""
+              var screenSeconds: Long = 0
+              var onPhoneSeconds: Long = 0
+              val apps: MutableMap<String, AppUse> = LinkedHashMap()
+
+              var interactive: Boolean = true
+              var unlocked: Boolean = true
+              var currentPkg: String = ""
+              var currentApp: String = ""
+              var currentSince: Long = 0L
+              private var lastPkg: String = ""
+
+              var lastUploadAt: Long = 0L
+              var lastMsg: String = ""
+              var uploading: Boolean = false
+
+              fun dayKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(Date())
+
+              fun hasPermission(c: Context): Boolean {
+                  val am = c.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+                  val mode = am.checkOpNoThrow(
+                      AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), c.packageName
+                  )
+                  return mode == AppOpsManager.MODE_ALLOWED
+              }
+
+              fun labelOf(c: Context, pkg: String): String {
+                  return try {
+                      val pm = c.packageManager
+                      val info = pm.getApplicationInfo(pkg, 0)
+                      pm.getApplicationLabel(info).toString()
+                  } catch (_: Exception) {
+                      pkg.substringAfterLast('.')
+                  }
+              }
+
+              private fun foregroundPkg(c: Context): String? {
+                  val usm = c.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
+                  val end = System.currentTimeMillis()
+                  try {
+                      val ev = usm.queryEvents(end - 120_000, end)
+                      var pkg: String? = null
+                      val e = UsageEvents.Event()
+                      while (ev.hasNextEvent()) {
+                          ev.getNextEvent(e)
+                          if (e.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) pkg = e.packageName
+                      }
+                      if (pkg != null) return pkg
+                      val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, end - 12 * 3600_000L, end)
+                      return stats?.filter { it.lastTimeUsed > 0 }?.maxByOrNull { it.lastTimeUsed }?.packageName
+                  } catch (_: Exception) {
+                      return null
+                  }
+              }
+
+              /** 每 20 秒采样一次，按间隔把时间记到对应应用头上 */
+              fun sample(c: Context, elapsedMs: Long) {
+                  val today = dayKey()
+                  if (day.isEmpty()) {
+                      day = today
+                      load(c)
+                  }
+                  if (day != today) {
+                      day = today
+                      screenSeconds = 0
+                      onPhoneSeconds = 0
+                      apps.clear()
+                      lastPkg = ""
+                  }
+                  val pm = c.getSystemService(Context.POWER_SERVICE) as PowerManager
+                  val km = c.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                  interactive = pm.isInteractive
+                  unlocked = !km.isKeyguardLocked
+                  val using = interactive && unlocked
+                  val sec = (elapsedMs / 1000).coerceIn(0, 300)
+
+                  val pkg = foregroundPkg(c)
+                  if (pkg != null && pkg != c.packageName) {
+                      if (pkg != currentPkg) currentSince = System.currentTimeMillis()
+                      currentPkg = pkg
+                      currentApp = labelOf(c, pkg)
+                  }
+
+                  if (!using) return
+                  screenSeconds += sec
+                  if (currentPkg.isEmpty()) return
+                  onPhoneSeconds += sec
+                  val a = apps.getOrPut(currentPkg) { AppUse(currentPkg, currentApp, 0, 0) }
+                  a.app = currentApp
+                  a.seconds += sec
+                  if (lastPkg != currentPkg) {
+                      a.opens += 1
+                      lastPkg = currentPkg
+                  }
+              }
+
+              fun top(n: Int): List<AppUse> = apps.values.sortedByDescending { it.seconds }.take(n)
+
+              fun currentMinutes(): Long = if (currentSince <= 0) 0 else ((System.currentTimeMillis() - currentSince) / 60000)
+
+              // ---------- 本地存档 ----------
+              fun save(c: Context) {
+                  val j = JSONObject()
+                  j.put("day", day)
+                  j.put("screen", screenSeconds)
+                  j.put("onPhone", onPhoneSeconds)
+                  val arr = JSONArray()
+                  apps.values.forEach { a ->
+                      val o = JSONObject()
+                      o.put("pkg", a.pkg); o.put("app", a.app); o.put("sec", a.seconds); o.put("opens", a.opens)
+                      arr.put(o)
+                  }
+                  j.put("apps", arr)
+                  c.getSharedPreferences("dida_watch_data", Context.MODE_PRIVATE).edit()
+                      .putString("today", j.toString()).apply()
+              }
+
+              fun load(c: Context) {
+                  try {
+                      val raw = c.getSharedPreferences("dida_watch_data", Context.MODE_PRIVATE)
+                          .getString("today", "") ?: ""
+                      if (raw.isEmpty()) return
+                      val j = JSONObject(raw)
+                      day = j.optString("day", "")
+                      screenSeconds = j.optLong("screen", 0)
+                      onPhoneSeconds = j.optLong("onPhone", 0)
+                      apps.clear()
+                      val arr = j.optJSONArray("apps") ?: JSONArray()
+                      for (i in 0 until arr.length()) {
+                          val o = arr.optJSONObject(i) ?: continue
+                          val pkg = o.optString("pkg")
+                          if (pkg.isEmpty()) continue
+                          apps[pkg] = AppUse(pkg, o.optString("app", pkg), o.optLong("sec", 0), o.optInt("opens", 0))
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              /** 上传给苹果端看的格式 */
+              fun toJson(): JSONObject {
+                  val j = JSONObject()
+                  j.put("app", "滴答监测")
+                  j.put("role", "watch")
+                  j.put("name", Settings.name)
+                  j.put("day", day.ifEmpty { dayKey() })
+                  j.put("updatedAt", System.currentTimeMillis())
+                  j.put("screenOn", interactive)
+                  j.put("unlocked", unlocked)
+                  j.put("using", interactive && unlocked)
+                  j.put("onPhoneSeconds", onPhoneSeconds)
+                  j.put("screenSeconds", screenSeconds)
+                  val cur = JSONObject()
+                  cur.put("pkg", currentPkg)
+                  cur.put("app", currentApp)
+                  cur.put("minutes", currentMinutes())
+                  j.put("current", cur)
+                  val arr = JSONArray()
+                  top(20).forEach { a ->
+                      val o = JSONObject()
+                      o.put("pkg", a.pkg)
+                      o.put("app", a.app)
+                      o.put("seconds", a.seconds)
+                      o.put("opens", a.opens)
+                      arr.put(o)
+                  }
+                  j.put("apps", arr)
+                  return j
+              }
+          }
+          K_USAGE
           cat > app/src/main/java/com/example/didaadmin/AdminService.kt <<'K_SVC'
           package com.example.didaadmin
 
@@ -457,6 +692,7 @@ jobs:
           import android.content.Intent
           import android.os.Build
           import android.os.IBinder
+          import android.os.SystemClock
           import androidx.core.app.NotificationCompat
           import kotlinx.coroutines.CoroutineScope
           import kotlinx.coroutines.Dispatchers
@@ -493,7 +729,15 @@ jobs:
                   if (started) return
                   started = true
                   scope.launch {
+                      if (Usage.day.isEmpty()) {
+                          Usage.day = Usage.dayKey()
+                          Usage.load(this@AdminService)
+                      }
+                      var lastTick = SystemClock.elapsedRealtime()
+                      var lastSave = lastTick
+                      var lastUsageUp = 0L
                       while (isActive) {
+                          delay(10_000)
                           Feed.busy = true
                           try {
                               val list = Api.listRiders()
@@ -504,8 +748,26 @@ jobs:
                               Feed.error = e.message ?: "连不上"
                           }
                           Feed.busy = false
+
+                          // 顺便采一次“本机现在在用哪个应用”
+                          val now = SystemClock.elapsedRealtime()
+                          try {
+                              Usage.sample(this@AdminService, now - lastTick)
+                          } catch (_: Exception) {
+                          }
+                          lastTick = now
+                          if (now - lastSave > 60_000) {
+                              lastSave = now
+                              Usage.save(this@AdminService)
+                          }
+                          if (Settings.auto && now - lastUsageUp > 180_000) {
+                              lastUsageUp = now
+                              Usage.uploading = true
+                              Usage.lastMsg = Api.uploadUsage()
+                              Usage.lastUploadAt = System.currentTimeMillis()
+                              Usage.uploading = false
+                          }
                           withContext(Dispatchers.Main) { refreshNotification() }
-                          delay(10_000)
                       }
                   }
               }
@@ -530,6 +792,8 @@ jobs:
                   val title = if (Feed.error.isNotEmpty()) "⚠︎ 连接断了：" + Feed.error
                   else "● 在线 $online 人 · 今日 ¥" + String.format("%.0f", today)
                   val text = if (Feed.error.isNotEmpty()) "还会自动重试，不用管它"
+                  else if (Usage.currentApp.isNotEmpty() && Usage.interactive && Usage.unlocked)
+                      "现在：${Usage.currentApp} · 亮屏 " + durText(Usage.screenSeconds)
                   else "已连接 · ${Feed.riders.size} 个骑手 · 每 10 秒自动刷新"
                   return NotificationCompat.Builder(this, "dida_admin_live")
                       .setContentTitle(title)
@@ -708,6 +972,7 @@ jobs:
                           detail != null -> DetailPage(detail)
                           tab == 0 -> OverviewPage(riders, msg) { selected = it }
                           tab == 1 -> RidersPage(riders, msg) { selected = it }
+                          tab == 2 -> MonitorPage(ctx) { refresh() }
                           else -> SettingsPage(ctx, onSaved = { refresh() }, onAutoChange = { v -> auto = v })
                       }
                   }
@@ -719,7 +984,8 @@ jobs:
                       ) {
                           TabItem("总览", tab == 0) { tab = 0 }
                           TabItem("骑手", tab == 1) { tab = 1 }
-                          TabItem("设置", tab == 2) { tab = 2 }
+                          TabItem("本机", tab == 2) { tab = 2 }
+                          TabItem("设置", tab == 3) { tab = 3 }
                       }
                   }
               }
@@ -938,6 +1204,129 @@ jobs:
                   }
                   drawCircle(Orange, radius = 9f, center = Offset(x(pts.last().second), y(pts.last().first)))
               }
+          }
+
+          @Composable
+          fun MonitorPage(ctx: android.content.Context, onRefresh: () -> Unit) {
+              var tick by remember { mutableStateOf(0L) }
+              var granted by remember { mutableStateOf(Usage.hasPermission(ctx)) }
+              var devName by remember { mutableStateOf(Settings.name) }
+              var sending by remember { mutableStateOf(false) }
+              val scope = rememberCoroutineScope()
+
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      delay(1000)
+                      tick = System.currentTimeMillis()
+                      granted = Usage.hasPermission(ctx)
+                  }
+              }
+
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  Spacer(Modifier.height(8.dp))
+                  if (!granted) {
+                      CardBox {
+                          Text("还差一步", color = RedC, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                          Text("要看「现在在用哪个应用」，得给它「使用情况访问权限」。", color = SubText, fontSize = 11.sp)
+                          Spacer(Modifier.height(10.dp))
+                          Button(onClick = {
+                              try {
+                                  ctx.startActivity(
+                                      android.content.Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                                          .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                  )
+                              } catch (_: Exception) {
+                              }
+                          }, colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
+                              Text("去打开权限", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                          }
+                      }
+                  }
+                  CardBox {
+                      Text("现在", color = SubText, fontSize = 12.sp)
+                      Text(
+                          when {
+                              !Usage.interactive -> "屏幕黑着"
+                              !Usage.unlocked -> "锁屏了"
+                              Usage.currentApp.isEmpty() -> "刚开机，等一下"
+                              else -> Usage.currentApp
+                          },
+                          color = if (Usage.interactive && Usage.unlocked) Color.White else SubText,
+                          fontSize = 28.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis
+                      )
+                      Text(
+                          if (Usage.interactive && Usage.unlocked)
+                              "手机亮着 · 已解锁" + (if (Usage.currentApp.isNotEmpty()) " · 这一轮 " + Usage.currentMinutes() + " 分钟" else "")
+                          else "手机没在用",
+                          color = if (Usage.interactive && Usage.unlocked) GreenC else SubText, fontSize = 11.sp
+                      )
+                  }
+                  Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                      MiniStat("亮屏", durText(Usage.screenSeconds), Color.White, Modifier.weight(1f))
+                      MiniStat("手机在手", durText(Usage.onPhoneSeconds), Orange, Modifier.weight(1f))
+                      MiniStat("应用数", Usage.apps.size.toString(), SubText, Modifier.weight(1f))
+                  }
+                  CardBox {
+                      Text("今天用得最多的", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(6.dp))
+                      val list = Usage.top(8)
+                      if (list.isEmpty()) {
+                          Text("还没有数据，等几十秒", color = SubText, fontSize = 12.sp)
+                      } else {
+                          val max = list.first().seconds.coerceAtLeast(1)
+                          list.forEachIndexed { i, a ->
+                              Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                                  Row(verticalAlignment = Alignment.CenterVertically) {
+                                      Text(a.app, color = Color.White, fontSize = 13.sp,
+                                          modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                      Text(durText(a.seconds), color = if (i == 0) Orange else SubText, fontSize = 12.sp)
+                                  }
+                                  Spacer(Modifier.height(4.dp))
+                                  Box(Modifier.fillMaxWidth().height(4.dp).background(Color(0xFF26262C), RoundedCornerShape(2.dp))) {
+                                      Box(
+                                          Modifier.fillMaxWidth((a.seconds.toFloat() / max.toFloat()).coerceIn(0.03f, 1f))
+                                              .height(4.dp)
+                                              .background(if (i == 0) Orange else BlueC, RoundedCornerShape(2.dp))
+                                      )
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  CardBox {
+                      Text("回传给苹果端", color = SubText, fontSize = 12.sp)
+                      Text("写进仓库 usage/" + devName + ".json，iPhone 那边直接读", color = SubText, fontSize = 10.sp)
+                      Spacer(Modifier.height(8.dp))
+                      OutlinedTextField(devName, { devName = it }, label = { Text("这台手机叫什么", fontSize = 11.sp) },
+                          modifier = Modifier.fillMaxWidth(), singleLine = true)
+                      Spacer(Modifier.height(8.dp))
+                      Button(onClick = {
+                          Settings.saveName(ctx, devName)
+                          scope.launch {
+                              sending = true
+                              Usage.lastMsg = Api.uploadUsage()
+                              Usage.lastUploadAt = System.currentTimeMillis()
+                              sending = false
+                          }
+                      }, colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
+                          Text(if (sending) "传着呢…" else "回传一次", color = Color.Black, fontSize = 13.sp)
+                      }
+                      Spacer(Modifier.height(6.dp))
+                      Text(
+                          if (Usage.lastMsg.isEmpty()) "还没回传过（每 3 分钟自动传一次，设置里可关）"
+                          else Usage.lastMsg + " · " + agoText(Usage.lastUploadAt),
+                          color = if (Usage.lastMsg.startsWith("已回传")) GreenC else SubText, fontSize = 11.sp
+                      )
+                  }
+                  Spacer(Modifier.height(20.dp))
+              }
+          }
+
+          fun durText(sec: Long): String {
+              if (sec <= 0) return "0 分"
+              val h = sec / 3600
+              val m = (sec % 3600) / 60
+              return if (h > 0) "$h 小时 $m 分" else "$m 分"
           }
 
           @Composable
