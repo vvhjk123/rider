@@ -1592,11 +1592,15 @@ jobs:
 
               private init() {}
 
-              var safeName: String {
+              /// 没填名字就用这台手机的名字，保证永远有个名字
+              var displayName: String {
                   let n = riderName.trimmingCharacters(in: .whitespacesAndNewlines)
-                  if n.isEmpty { return "骑手1" }
+                  return n.isEmpty ? UIDevice.current.name : n
+              }
+
+              var safeName: String {
                   let bad = CharacterSet(charactersIn: "/\\:*?\"<>| ")
-                  return n.components(separatedBy: bad).joined(separator: "_")
+                  return displayName.components(separatedBy: bad).joined(separator: "_")
               }
 
               private var apiURL: URL? {
@@ -1669,10 +1673,6 @@ jobs:
               @MainActor func send(manager: LiveActivityManager, track: TrackStore, silent: Bool, retry: Int = 0) {
                   guard let url = apiURL else {
                       if !silent { message = "先填 token 和 owner/repo" }
-                      return
-                  }
-                  if riderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                      if !silent { message = "先在上面填自己的名字（站长按名字认人）" }
                       return
                   }
                   if !token.hasPrefix("github_pat_") && !token.hasPrefix("ghp_") {
@@ -3263,7 +3263,7 @@ jobs:
               private var moneySection: some View {
                   Section {
                       HStack(spacing: 6) {
-                          Text("v9.5 · 选项卡版").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                          Text("v9.6 · 选项卡版").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                           Text("账号登录 · 打开即连").font(.caption2).foregroundStyle(.secondary)
                           Spacer(minLength: 0)
                       }
@@ -3534,95 +3534,21 @@ jobs:
           // MARK: - 设置
 
           struct SettingsTab: View {
-              @StateObject private var manager = LiveActivityManager.shared
-              @StateObject private var sync = SyncRemote.shared
               @StateObject private var cfg = ConfigCenter.shared
               @StateObject private var loc = LocationKeeper.shared
               @AppStorage("deepKeepAlive") private var deepKeepAlive: Bool = true
-              @State private var scanning = false
 
               var body: some View {
                   NavigationStack {
                       Form {
                           AccountCard()
-                          reportSection
                           cloudSection
                           keepSection
                           networkSection
                       }
                       .navigationTitle("设置")
                       .navigationBarTitleDisplayMode(.inline)
-                      .sheet(isPresented: $scanning) {
-                          ScannerView(onResult: { code in
-                              sync.applyCode(code)
-                              scanning = false
-                          }, onClose: { scanning = false })
-                      }
                   }
-              }
-
-              private var reportSection: some View {
-                  Section {
-                      TextField("我的名字（站长按这个认人）", text: $sync.riderName)
-                      TextField("或手动填 token（一般不用管）", text: $sync.token)
-                          .textInputAutocapitalization(.never)
-                          .autocorrectionDisabled()
-                      TextField("仓库 owner/repo", text: $sync.repo)
-                          .textInputAutocapitalization(.never)
-                          .autocorrectionDisabled()
-                      Toggle("实时上报（每 10 秒自动推一次）", isOn: $sync.autoOn)
-                      Button {
-                          sync.upload(manager: manager, track: TrackStore.shared)
-                      } label: {
-                          HStack {
-                              Text("立刻上报一次")
-                              Spacer()
-                              if sync.busy { ProgressView() }
-                          }
-                      }
-                      TimelineView(.periodic(from: .now, by: 1)) { _ in
-                          HStack {
-                              Text("实时状态")
-                              Spacer()
-                              Text(syncStatusText)
-                                  .font(.caption)
-                                  .foregroundStyle(sync.online ? Color.green : Color.red)
-                          }
-                      }
-                      if !sync.autoError.isEmpty {
-                          Text("上次没推上去：" + sync.autoError)
-                              .font(.caption)
-                              .foregroundStyle(.red)
-                      }
-                      Button {
-                          scanning = true
-                      } label: {
-                          HStack {
-                              Text("扫站长的绑定码（一般不用）")
-                              Spacer()
-                              Image(systemName: "qrcode.viewfinder")
-                          }
-                      }
-                      Button {
-                          sync.checkNetwork()
-                      } label: {
-                          Text("测一下网络通不通")
-                      }
-                      if !sync.netReport.isEmpty {
-                          Text(sync.netReport).font(.caption2).foregroundStyle(.secondary)
-                      }
-                  } header: {
-                      Text("上报给站长")
-                  } footer: {
-                      Text("今天跑了多少单、挣了多少、走的路线、在哪停了几分钟都会传到 riders/名字.json。")
-                          .font(.footnote)
-                  }
-              }
-
-              private var syncStatusText: String {
-                  if !sync.autoOn { return "已关" }
-                  if sync.online { return "● 在线 · " + gapText(sync.lastAutoAt) + "前推过" }
-                  return "○ 断了" + (sync.autoError.isEmpty ? "，等重连" : "：" + sync.autoError)
               }
 
               private var cloudSection: some View {
@@ -3694,7 +3620,7 @@ jobs:
                       HStack {
                           Text("App 版本")
                           Spacer()
-                          Text("v9.5").foregroundStyle(.secondary)
+                          Text("v9.6").foregroundStyle(.secondary)
                       }
                       Text("滴答到账 · 账号登录 · 位置共享 · 四个选项卡")
                           .font(.caption2)
