@@ -4042,12 +4042,6 @@ jobs:
                       }
                       .background(Color.white)
                       .toolbar(.hidden, for: .navigationBar)
-                      .onAppear {
-                          shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders)
-                      }
-                      .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
-                          shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders)
-                      }
                   }
               }
           }
@@ -4104,12 +4098,6 @@ jobs:
                       }
                       .background(Color.white)
                       .toolbar(.hidden, for: .navigationBar)
-                      .onAppear {
-                          shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders)
-                      }
-                      .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
-                          shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders)
-                      }
                   }
               }
 
