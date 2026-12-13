@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 8
-                  versionName "1.7"
+                  versionCode 9
+                  versionName "1.8"
               }
 
               buildTypes {
@@ -104,6 +104,9 @@ jobs:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
               <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
                   tools:ignore="ProtectedPermissions" />
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
@@ -246,6 +249,21 @@ jobs:
            * 内容走 raw.githubusercontent（不限流、没缓存），不通再退到 jsDelivr。
            * token 只在"批请假"这种写操作时才需要。
            */
+
+          data class ShareEvent(val t: Long, val title: String, val detail: String)
+
+          data class ShareDevice(
+              val name: String,
+              val role: String,
+              val lat: Double,
+              val lon: Double,
+              val place: String,
+              val updatedAt: Long,
+              val using: Boolean,
+              val currentApp: String,
+              val events: List<ShareEvent>
+          )
+
           object Api {
 
               var token: String = ""
@@ -415,6 +433,87 @@ jobs:
                       leaveNote = leave?.optString("note", "") ?: "",
                       leaveReason = leave?.optString("reason", "") ?: ""
                   )
+              }
+
+              /** 把自己的位置 / 报备事件写进 share/<设备名>.json */
+              suspend fun uploadShare(): String = withContext(Dispatchers.IO) {
+                  if (token.isEmpty()) return@withContext ""
+                  val nm = Settings.name.ifEmpty { "安卓" }
+                  val path = "share/" + java.net.URLEncoder.encode(nm, "UTF-8").replace("+", "%20") + ".json"
+                  val url = "https://api.github.com/repos/$repo/contents/$path"
+                  var sha = ""
+                  try {
+                      val gc = http(url, auth = true)
+                      val t = body(gc)
+                      if (gc.responseCode == 200) sha = JSONObject(t).optString("sha")
+                  } catch (_: Exception) {
+                  }
+                  val payload = JSONObject()
+                  payload.put("message", "位置报备：" + nm)
+                  payload.put("content", Base64.encodeToString(Share.toJson().toString(2).toByteArray(), Base64.NO_WRAP))
+                  if (sha.isNotEmpty()) payload.put("sha", sha)
+                  try {
+                      val pc = http(url, "PUT", auth = true)
+                      pc.doOutput = true
+                      pc.setRequestProperty("Content-Type", "application/json")
+                      pc.outputStream.write(payload.toString().toByteArray())
+                      val code = pc.responseCode
+                      if (code in 200..299) "位置已同步" else "位置同步失败 HTTP $code"
+                  } catch (e: Exception) {
+                      "位置同步失败：" + (e.message ?: "网络不通")
+                  }
+              }
+
+              /** 读 share/ 下所有设备的动态（谁的手机、在哪、最近发生了什么） */
+              suspend fun listShares(): List<ShareDevice> = withContext(Dispatchers.IO) {
+                  val files = try {
+                      val c = http("https://api.github.com/repos/$repo/contents/share", auth = true)
+                      val t = body(c)
+                      if (c.responseCode == 404) return@withContext emptyList()
+                      if (c.responseCode !in 200..299) return@withContext emptyList()
+                      val arr = JSONArray(t)
+                      (0 until arr.length()).mapNotNull { i ->
+                          val n = arr.optJSONObject(i)?.optString("name") ?: return@mapNotNull null
+                          if (n.endsWith(".json")) n else null
+                      }
+                  } catch (_: Exception) {
+                      emptyList()
+                  }
+                  if (files.isEmpty()) return@withContext emptyList()
+                  val out = coroutineScope {
+                      files.take(30).map { f ->
+                          async(Dispatchers.IO) {
+                              try {
+                                  val u = "https://raw.githubusercontent.com/$repo/main/share/$f"
+                                  val c = http(u)
+                                  val t = body(c)
+                                  if (c.responseCode !in 200..299 || !t.trimStart().startsWith("{")) return@async null
+                                  val j = JSONObject(t)
+                                  val ev = mutableListOf<ShareEvent>()
+                                  j.optJSONArray("events")?.let { a ->
+                                      for (i in 0 until a.length()) {
+                                          val o = a.optJSONObject(i) ?: continue
+                                          ev.add(ShareEvent(o.optLong("t"), o.optString("title"), o.optString("detail")))
+                                      }
+                                  }
+                                  ShareDevice(
+                                      name = j.optString("name", f.removeSuffix(".json")),
+                                      role = j.optString("role", "android"),
+                                      lat = j.optDouble("lat", 0.0),
+                                      lon = j.optDouble("lon", 0.0),
+                                      place = j.optString("place", ""),
+                                      updatedAt = j.optLong("updatedAt", 0),
+                                      using = j.optBoolean("using", false),
+                                      currentApp = j.optString("currentApp", ""),
+                                      events = ev.sortedByDescending { it.t }
+                                  )
+                              } catch (_: Exception) {
+                                  null
+                              }
+                          }
+                      }.awaitAll()
+                  }.filterNotNull()
+                  out.sortedByDescending { it.updatedAt }
               }
 
               /** 把本机今天的手机使用情况写进 usage/<设备名>.json，苹果端读这个 */
@@ -680,6 +779,197 @@ jobs:
               }
           }
           K_USAGE
+          cat > app/src/main/java/com/example/didaadmin/Share.kt <<'K_SHARE'
+          package com.example.didaadmin
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.location.Location
+          import android.location.LocationListener
+          import android.location.LocationManager
+          import android.os.Bundle
+          import android.os.Looper
+          import androidx.core.content.ContextCompat
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          data class Place(val name: String, val lat: Double, val lon: Double, val r: Float, var inside: Boolean = false)
+
+          /**
+           * 位置共享 + 自动报备：自己的位置、哪些地方（家/公司/站点）进出过、今天发生过什么。
+           * 全部塞进一个文件 share/<设备名>.json，另一头（iPhone）直接读。
+           */
+          object Share {
+
+              var lat: Double = 0.0
+              var lon: Double = 0.0
+              var acc: Float = 0f
+              var placeName: String = ""
+              var lastAt: Long = 0L
+              var lastUp: Long = 0L
+              var lastEvent: String = ""
+              var lastPkg: String = ""
+
+              val places: MutableList<Place> = mutableListOf()
+              val events: MutableList<JSONObject> = mutableListOf()
+
+              private var listener: LocationListener? = null
+              private var started = false
+
+              fun load(c: Context) {
+                  val sp = c.getSharedPreferences("dida_share", Context.MODE_PRIVATE)
+                  places.clear()
+                  try {
+                      val pa = JSONArray(sp.getString("places", "[]") ?: "[]")
+                      for (i in 0 until pa.length()) {
+                          val o = pa.optJSONObject(i) ?: continue
+                          places.add(Place(o.optString("name"), o.optDouble("lat"), o.optDouble("lon"),
+                              o.optDouble("r", 200.0).toFloat(), o.optBoolean("inside", false)))
+                      }
+                  } catch (_: Exception) {
+                  }
+                  events.clear()
+                  try {
+                      val ea = JSONArray(sp.getString("events", "[]") ?: "[]")
+                      for (i in 0 until ea.length()) {
+                          ea.optJSONObject(i)?.let { events.add(it) }
+                      }
+                  } catch (_: Exception) {
+                  }
+                  lat = sp.getString("lat", "0")?.toDoubleOrNull() ?: 0.0
+                  lon = sp.getString("lon", "0")?.toDoubleOrNull() ?: 0.0
+                  placeName = sp.getString("place", "") ?: ""
+                  lastAt = sp.getLong("lastAt", 0)
+              }
+
+              fun save(c: Context) {
+                  val pa = JSONArray()
+                  places.forEach {
+                      val o = JSONObject()
+                      o.put("name", it.name); o.put("lat", it.lat); o.put("lon", it.lon)
+                      o.put("r", it.r); o.put("inside", it.inside)
+                      pa.put(o)
+                  }
+                  val ea = JSONArray()
+                  events.take(60).forEach { ea.put(it) }
+                  c.getSharedPreferences("dida_share", Context.MODE_PRIVATE).edit()
+                      .putString("places", pa.toString())
+                      .putString("events", ea.toString())
+                      .putString("lat", lat.toString())
+                      .putString("lon", lon.toString())
+                      .putString("place", placeName)
+                      .putLong("lastAt", lastAt)
+                      .apply()
+              }
+
+              fun addEvent(kind: String, title: String, detail: String) {
+                  val o = JSONObject()
+                  o.put("t", System.currentTimeMillis())
+                  o.put("kind", kind)
+                  o.put("title", title)
+                  o.put("detail", detail)
+                  events.add(0, o)
+                  while (events.size > 60) events.removeAt(events.size - 1)
+                  lastEvent = title
+              }
+
+              private fun km(la1: Double, lo1: Double, la2: Double, lo2: Double): Double {
+                  val r = 6371.0
+                  val dLat = Math.toRadians(la2 - la1)
+                  val dLon = Math.toRadians(lo2 - lo1)
+                  val a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                      Math.cos(Math.toRadians(la1)) * Math.cos(Math.toRadians(la2)) *
+                      Math.sin(dLon / 2) * Math.sin(dLon / 2)
+                  return r * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+              }
+
+              /** 收到新坐标：更新位置，判断进出哪些地方，自动记一条 */
+              fun onLocation(c: Context, la: Double, lo: Double, accuracy: Float) {
+                  lat = la
+                  lon = lo
+                  acc = accuracy
+                  lastAt = System.currentTimeMillis()
+                  var cur = ""
+                  places.forEach { p ->
+                      val d = km(la, lo, p.lat, p.lon) * 1000.0
+                      val inside = d <= p.r
+                      if (inside) cur = p.name
+                      if (inside != p.inside) {
+                          p.inside = inside
+                          if (inside) {
+                              addEvent("place", "到" + p.name + "了", "进了「" + p.name + "」")
+                          } else {
+                              addEvent("place", "离开了" + p.name, "出了「" + p.name + "」")
+                          }
+                      }
+                  }
+                  placeName = cur
+                  save(c)
+              }
+
+              /** 用当前位置设一个地方（家 / 公司 / 站点） */
+              fun putPlace(c: Context, name: String): String {
+                  if (lat == 0.0 && lon == 0.0) return "还没有定位，等一会儿再试"
+                  places.removeAll { it.name == name }
+                  places.add(Place(name, lat, lon, 200f, true))
+                  addEvent("place", "设好了「" + name + "」", name)
+                  save(c)
+                  return "已把当前位置设成「" + name + "」"
+              }
+
+              fun start(c: Context) {
+                  if (started) return
+                  val fine = ContextCompat.checkSelfPermission(c, Manifest.permission.ACCESS_FINE_LOCATION)
+                  val coarse = ContextCompat.checkSelfPermission(c, Manifest.permission.ACCESS_COARSE_LOCATION)
+                  if (fine != PackageManager.PERMISSION_GRANTED && coarse != PackageManager.PERMISSION_GRANTED) return
+                  val lm = c.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+                  val l = object : LocationListener {
+                      override fun onLocationChanged(location: Location) {
+                          if (location.latitude != 0.0 || location.longitude != 0.0) {
+                              onLocation(c, location.latitude, location.longitude, location.accuracy)
+                          }
+                      }
+
+                      override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                      override fun onProviderEnabled(provider: String) {}
+                      override fun onProviderDisabled(provider: String) {}
+                  }
+                  listener = l
+                  try {
+                      if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                          lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 60_000L, 20f, l, Looper.getMainLooper())
+                      }
+                      if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                          lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 60_000L, 20f, l, Looper.getMainLooper())
+                      }
+                      lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)?.let {
+                          onLocation(c, it.latitude, it.longitude, it.accuracy)
+                      }
+                      started = true
+                  } catch (_: SecurityException) {
+                  } catch (_: Exception) {
+                  }
+              }
+
+              fun toJson(): JSONObject {
+                  val j = JSONObject()
+                  j.put("name", Settings.name)
+                  j.put("role", "android")
+                  j.put("lat", lat)
+                  j.put("lon", lon)
+                  j.put("acc", acc.toDouble())
+                  j.put("place", placeName)
+                  j.put("updatedAt", System.currentTimeMillis())
+                  j.put("using", Usage.interactive && Usage.unlocked)
+                  j.put("currentApp", Usage.currentApp)
+                  val ea = JSONArray()
+                  events.take(30).forEach { ea.put(it) }
+                  j.put("events", ea)
+                  return j
+              }
+          }
+          K_SHARE
           cat > app/src/main/java/com/example/didaadmin/AdminService.kt <<'K_SVC'
           package com.example.didaadmin
 
@@ -715,6 +1005,8 @@ jobs:
               override fun onCreate() {
                   super.onCreate()
                   createChannel()
+                  Share.load(this)
+                  Share.start(this)
               }
 
               override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -736,6 +1028,7 @@ jobs:
                       var lastTick = SystemClock.elapsedRealtime()
                       var lastSave = lastTick
                       var lastUsageUp = 0L
+                      var lastShareUp = 0L
                       while (isActive) {
                           delay(10_000)
                           Feed.busy = true
@@ -759,6 +1052,21 @@ jobs:
                           if (now - lastSave > 60_000) {
                               lastSave = now
                               Usage.save(this@AdminService)
+                          }
+                          // 前台应用变了，记一条"打开了 xx"
+                          if (Usage.currentApp.isNotEmpty() && Usage.currentApp != Share.lastPkg &&
+                              Usage.interactive && Usage.unlocked
+                          ) {
+                              val prev = Share.lastPkg
+                              Share.lastPkg = Usage.currentApp
+                              if (prev.isNotEmpty()) {
+                                  Share.addEvent("app", "打开了 " + Usage.currentApp, "之前是 " + prev)
+                                  Share.save(this@AdminService)
+                              }
+                          }
+                          if (Settings.auto && now - lastShareUp > 90_000) {
+                              lastShareUp = now
+                              Api.uploadShare()
                           }
                           if (Settings.auto && now - lastUsageUp > 180_000) {
                               lastUsageUp = now
@@ -864,9 +1172,11 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   Settings.load(this)
-                  if (android.os.Build.VERSION.SDK_INT >= 33) {
-                      requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 9)
-                  }
+                  val perms = mutableListOf<String>()
+                  if (android.os.Build.VERSION.SDK_INT >= 33) perms.add(android.Manifest.permission.POST_NOTIFICATIONS)
+                  perms.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                  perms.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                  requestPermissions(perms.toTypedArray(), 9)
                   try {
                       androidx.core.content.ContextCompat.startForegroundService(
                           this, android.content.Intent(this, AdminService::class.java)
@@ -973,6 +1283,7 @@ jobs:
                           tab == 0 -> OverviewPage(riders, msg) { selected = it }
                           tab == 1 -> RidersPage(riders, msg) { selected = it }
                           tab == 2 -> MonitorPage(ctx) { refresh() }
+                          tab == 3 -> SharePage()
                           else -> SettingsPage(ctx, onSaved = { refresh() }, onAutoChange = { v -> auto = v })
                       }
                   }
@@ -985,7 +1296,8 @@ jobs:
                           TabItem("总览", tab == 0) { tab = 0 }
                           TabItem("骑手", tab == 1) { tab = 1 }
                           TabItem("本机", tab == 2) { tab = 2 }
-                          TabItem("设置", tab == 3) { tab = 3 }
+                          TabItem("动态", tab == 3) { tab = 3 }
+                          TabItem("设置", tab == 4) { tab = 4 }
                       }
                   }
               }
@@ -1212,6 +1524,7 @@ jobs:
               var granted by remember { mutableStateOf(Usage.hasPermission(ctx)) }
               var devName by remember { mutableStateOf(Settings.name) }
               var sending by remember { mutableStateOf(false) }
+              var placeMsg by remember { mutableStateOf("") }
               val scope = rememberCoroutineScope()
 
               LaunchedEffect(Unit) {
@@ -1294,6 +1607,36 @@ jobs:
                       }
                   }
                   CardBox {
+                      Text("自动报备的地点", color = SubText, fontSize = 12.sp)
+                      Text(
+                          if (Share.placeName.isNotEmpty()) "现在在「" + Share.placeName + "」"
+                          else if (Share.lat != 0.0) "现在 " + "%.4f, %.4f".format(Share.lat, Share.lon) + " · 不在设定地点"
+                          else "还没定位，等一会儿",
+                          color = if (Share.placeName.isNotEmpty()) GreenC else SubText, fontSize = 11.sp
+                      )
+                      Spacer(Modifier.height(8.dp))
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          listOf("家", "公司", "站点").forEach { nm ->
+                              OutlinedButton(onClick = {
+                                  Settings.saveName(ctx, devName)
+                                  Share.load(ctx)
+                                  val r = Share.putPlace(ctx, nm)
+                                  Usage.lastMsg = Usage.lastMsg
+                                  placeMsg = r
+                              }, modifier = Modifier.weight(1f)) {
+                                  Text("设" + nm, color = Color.White, fontSize = 11.sp)
+                              }
+                          }
+                      }
+                      if (placeMsg.isNotEmpty()) {
+                          Spacer(Modifier.height(6.dp))
+                          Text(placeMsg, color = Orange, fontSize = 10.sp)
+                      }
+                      Spacer(Modifier.height(4.dp))
+                      Text("进出这些点（200 米内）会自动记一条，苹果端「动态」里能看到", color = SubText, fontSize = 9.sp)
+                  }
+
+                  CardBox {
                       Text("回传给苹果端", color = SubText, fontSize = 12.sp)
                       Text("写进仓库 usage/" + devName + ".json，iPhone 那边直接读", color = SubText, fontSize = 10.sp)
                       Spacer(Modifier.height(8.dp))
@@ -1327,6 +1670,63 @@ jobs:
               val h = sec / 3600
               val m = (sec % 3600) / 60
               return if (h > 0) "$h 小时 $m 分" else "$m 分"
+          }
+
+          @Composable
+          fun SharePage() {
+              var list by remember { mutableStateOf<List<ShareDevice>>(emptyList()) }
+              var err by remember { mutableStateOf("") }
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      try {
+                          list = Api.listShares()
+                          err = ""
+                      } catch (e: Exception) {
+                          err = e.message ?: "读不到"
+                      }
+                      delay(15000)
+                  }
+              }
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  Spacer(Modifier.height(8.dp))
+                  if (list.isEmpty()) {
+                      CardBox {
+                          Text(if (err.isEmpty()) "还没有人共享位置" else err, color = SubText, fontSize = 12.sp)
+                          Spacer(Modifier.height(4.dp))
+                          Text("自己的位置每 90 秒传一次，对方在苹果端「动态」里就能看到", color = SubText, fontSize = 10.sp)
+                      }
+                  }
+                  list.forEach { d ->
+                      CardBox {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text(d.name, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
+                                  modifier = Modifier.weight(1f))
+                              Text(agoText(d.updatedAt), color = SubText, fontSize = 10.sp)
+                          }
+                          Spacer(Modifier.height(3.dp))
+                          Text(
+                              if (d.place.isNotEmpty()) "在「" + d.place + "」"
+                              else if (d.lat != 0.0) "%.4f, %.4f".format(d.lat, d.lon)
+                              else "还没定位",
+                              color = if (d.place.isNotEmpty()) GreenC else SubText, fontSize = 12.sp
+                          )
+                          Text(
+                              if (d.using) "手机在用：" + d.currentApp else "手机没在用",
+                              color = SubText, fontSize = 10.sp
+                          )
+                          if (d.events.isNotEmpty()) {
+                              Spacer(Modifier.height(6.dp))
+                              d.events.take(6).forEach { e ->
+                                  Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                                      Text(e.title, color = Color.White, fontSize = 11.5.sp, modifier = Modifier.weight(1f))
+                                      Text(agoText(e.t), color = SubText, fontSize = 9.sp)
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  Spacer(Modifier.height(20.dp))
+              }
           }
 
           @Composable
