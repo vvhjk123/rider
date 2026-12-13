@@ -2865,6 +2865,297 @@ jobs:
               }
           }
           SWIFT_S
+          mkdir -p $(dirname App/Login.swift)
+          cat > App/Login.swift <<'SWIFT_T'
+          //
+          //  Login.swift
+          //  用 GitHub 账号登录一次，之后永久自动连（不再填 token、不再扫码）。
+          //  走 GitHub 的「设备授权」：App 拿一个 8 位码，你在浏览器里点一下授权，
+          //  App 自动拿到令牌，存本地，以后再也不用管。
+          //
+
+          import Foundation
+          import SwiftUI
+          import UIKit
+
+          @MainActor
+          final class GitHubLogin: ObservableObject {
+
+              static let shared = GitHubLogin()
+              /// GitHub CLI 的公开 client_id，只用来走设备授权，不需要密钥
+              static let clientId = "178c6fc778ccc68e1d6a"
+
+              enum Phase {
+                  case idle
+                  case waiting
+                  case done
+                  case failed
+              }
+
+              @Published var phase: Phase = .idle
+              @Published var code: String = ""
+              @Published var message: String = ""
+              @Published var busy: Bool = false
+              @Published var showSheet: Bool = false
+
+              private var task: Task<Void, Never>?
+
+              var loggedIn: Bool { !SyncRemote.shared.token.isEmpty }
+
+              func start() {
+                  if busy { return }
+                  busy = true
+                  phase = .waiting
+                  code = ""
+                  message = "正在向 GitHub 要登录码…"
+                  task?.cancel()
+                  task = Task { await run() }
+              }
+
+              private func run() async {
+                  do {
+                      guard let (user, device, interval) = try await requestCode() else {
+                          phase = .failed
+                          message = "连不上 GitHub，检查网络再试"
+                          busy = false
+                          return
+                      }
+                      code = user
+                      message = "在浏览器里输入下面的码，点绿色的 Authorize 就行"
+                      openBrowser()
+                      var waited = 0
+                      while !Task.isCancelled && waited < 890 {
+                          try? await Task.sleep(nanoseconds: UInt64(max(interval, 5)) * 1_000_000_000)
+                          waited += max(interval, 5)
+                          let r = try await pollOnce(device)
+                          switch r {
+                          case .token(let t):
+                              SyncRemote.shared.token = t
+                              if SyncRemote.shared.riderName.trimmingCharacters(in: .whitespaces).isEmpty {
+                                  SyncRemote.shared.riderName = UIDevice.current.name
+                              }
+                              phase = .done
+                              message = "登录好了，以后打开就自动连"
+                              busy = false
+                              SyncRemote.shared.run(manager: LiveActivityManager.shared, track: TrackStore.shared)
+                              ShareBoard.shared.push()
+                              return
+                          case .pending:
+                              continue
+                          case .slowDown:
+                              try? await Task.sleep(nanoseconds: 5_000_000_000)
+                              continue
+                          case .denied:
+                              phase = .failed
+                              message = "授权被取消了，再点一次登录"
+                              busy = false
+                              return
+                          case .expired:
+                              phase = .failed
+                              message = "这个码过期了，重新点登录"
+                              busy = false
+                              return
+                          }
+                      }
+                      if phase == .waiting {
+                          phase = .failed
+                          message = "等太久了，重新点登录"
+                          busy = false
+                      }
+                  } catch {
+                      phase = .failed
+                      message = "登录失败：" + SyncRemote.human(error)
+                      busy = false
+                  }
+              }
+
+              func openBrowser() {
+                  if let u = URL(string: "https://github.com/login/device") {
+                      UIApplication.shared.open(u)
+                  }
+              }
+
+              func cancel() {
+                  task?.cancel()
+                  busy = false
+                  if phase == .waiting { phase = .idle }
+              }
+
+              func logout() {
+                  SyncRemote.shared.token = ""
+                  phase = .idle
+                  code = ""
+                  message = "已退出，点登录可以重新连"
+              }
+
+              // MARK: - 协议
+
+              private func requestCode() async throws -> (String, String, Int)? {
+                  guard let url = URL(string: "https://github.com/login/device/code") else { return nil }
+                  var req = URLRequest(url: url)
+                  req.httpMethod = "POST"
+                  req.timeoutInterval = 25
+                  req.setValue("application/json", forHTTPHeaderField: "Accept")
+                  req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                  req.httpBody = "client_id=\(Self.clientId)&scope=repo".data(using: .utf8)
+                  let (data, _) = try await URLSession.shared.data(for: req)
+                  guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                        let user = o["user_code"] as? String,
+                        let device = o["device_code"] as? String else { return nil }
+                  let interval = o["interval"] as? Int ?? 5
+                  return (user, device, interval)
+              }
+
+              private enum PollResult {
+                  case token(String)
+                  case pending
+                  case slowDown
+                  case denied
+                  case expired
+              }
+
+              private func pollOnce(_ device: String) async throws -> PollResult {
+                  guard let url = URL(string: "https://github.com/login/oauth/access_token") else { return .expired }
+                  var req = URLRequest(url: url)
+                  req.httpMethod = "POST"
+                  req.timeoutInterval = 25
+                  req.setValue("application/json", forHTTPHeaderField: "Accept")
+                  req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                  req.httpBody = ("client_id=\(Self.clientId)&device_code=\(device)"
+                                  + "&grant_type=urn:ietf:params:oauth:grant-type:device_code").data(using: .utf8)
+                  let (data, _) = try await URLSession.shared.data(for: req)
+                  guard let o = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return .pending }
+                  if let t = o["access_token"] as? String { return .token(t) }
+                  switch (o["error"] as? String) ?? "" {
+                  case "authorization_pending": return .pending
+                  case "slow_down": return .slowDown
+                  case "access_denied": return .denied
+                  case "expired_token": return .expired
+                  default: return .pending
+                  }
+              }
+          }
+
+          /// 设置页最上面的「账号」卡：登录一次，之后打开就自动连
+          struct AccountCard: View {
+              @ObservedObject private var login = GitHubLogin.shared
+              @ObservedObject private var sync = SyncRemote.shared
+
+              var body: some View {
+                  Section {
+                      if sync.token.isEmpty {
+                          Button {
+                              login.showSheet = true
+                              login.start()
+                          } label: {
+                              HStack(spacing: 10) {
+                                  Image(systemName: "person.crop.circle.badge.checkmark")
+                                      .foregroundStyle(Color.green)
+                                  VStack(alignment: .leading, spacing: 2) {
+                                      Text("用 GitHub 账号登录")
+                                      Text("一次就行，以后打开自动连，不用再填 token")
+                                          .font(.caption2)
+                                          .foregroundStyle(Color.secondary)
+                                  }
+                                  Spacer()
+                              }
+                          }
+                      } else {
+                          HStack(spacing: 10) {
+                              Image(systemName: "checkmark.seal.fill").foregroundStyle(Color.green)
+                              VStack(alignment: .leading, spacing: 2) {
+                                  Text("已登录 GitHub")
+                                  Text("两边的滴答已经绑在一起，打开就同步")
+                                      .font(.caption2)
+                                      .foregroundStyle(Color.secondary)
+                              }
+                              Spacer()
+                          }
+                          Button(role: .destructive) {
+                              login.logout()
+                          } label: {
+                              Text("退出登录")
+                          }
+                      }
+                  } header: {
+                      Text("账号")
+                  } footer: {
+                      Text("登录用的是 GitHub 官方授权页，密码只在 GitHub 网站上输入，App 只拿到一个能读写这个仓库的令牌，存在这台手机上。")
+                          .font(.footnote)
+                  }
+                  .sheet(isPresented: $login.showSheet) {
+                      LoginSheet()
+                  }
+              }
+          }
+
+          struct LoginSheet: View {
+              @ObservedObject private var login = GitHubLogin.shared
+              @Environment(\.dismiss) private var dismiss
+
+              var body: some View {
+                  NavigationStack {
+                      VStack(spacing: 18) {
+                          Spacer(minLength: 10)
+                          switch login.phase {
+                          case .done:
+                              Image(systemName: "checkmark.circle.fill")
+                                  .font(.system(size: 54))
+                                  .foregroundStyle(Color.green)
+                              Text("登录成功").font(.title3.bold())
+                              Text(login.message).font(.footnote).foregroundStyle(.secondary)
+                                  .multilineTextAlignment(.center)
+                          case .failed:
+                              Image(systemName: "exclamationmark.triangle.fill")
+                                  .font(.system(size: 46))
+                                  .foregroundStyle(Color.orange)
+                              Text(login.message).font(.footnote).multilineTextAlignment(.center)
+                              Button("再试一次") { login.start() }
+                                  .buttonStyle(.borderedProminent)
+                          default:
+                              Text("请在浏览器里输入这个码")
+                                  .font(.footnote)
+                                  .foregroundStyle(.secondary)
+                              Text(login.code.isEmpty ? "······" : login.code)
+                                  .font(.system(size: 40, weight: .heavy, design: .monospaced))
+                                  .tracking(2)
+                                  .padding(.vertical, 6)
+                              Button {
+                                  login.openBrowser()
+                              } label: {
+                                  Label("打开 github.com/login/device", systemImage: "safari")
+                              }
+                              .buttonStyle(.borderedProminent)
+                              HStack(spacing: 8) {
+                                  ProgressView()
+                                  Text(login.code.isEmpty ? "正在取码…" : "等你授权，好了自动跳回来")
+                                      .font(.caption)
+                                      .foregroundStyle(.secondary)
+                              }
+                              Text(login.message)
+                                  .font(.caption2)
+                                  .foregroundStyle(.secondary)
+                                  .multilineTextAlignment(.center)
+                                  .padding(.horizontal, 24)
+                          }
+                          Spacer()
+                          Button {
+                              login.cancel()
+                              dismiss()
+                          } label: {
+                              Text("关闭")
+                          }
+                          .padding(.bottom, 8)
+                      }
+                      .navigationTitle("登录 GitHub")
+                      .navigationBarTitleDisplayMode(.inline)
+                  }
+                  .onDisappear {
+                      if login.phase != .waiting { login.showSheet = false }
+                  }
+              }
+          }
+          SWIFT_T
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -2898,7 +3189,7 @@ jobs:
                       Form {
                           Section {
                               HStack {
-                                  Text("v9.3 · 打开即连 · 位置共享").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("v9.4 · 账号登录 · 打开即连").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                                   Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
                                   Spacer(minLength: 0)
                               }
@@ -3135,6 +3426,8 @@ jobs:
                                   .font(.footnote)
                           }
 
+                          AccountCard()
+
                           Section {
                               Button {
                                   scanning = true
@@ -3146,7 +3439,7 @@ jobs:
                                   }
                               }
                               TextField("我的名字（站长按这个认人）", text: $sync.riderName)
-                              TextField("GitHub token（github_pat_…）", text: $sync.token)
+                              TextField("或手动填 token（一般不用管）", text: $sync.token)
                                   .textInputAutocapitalization(.never)
                                   .autocorrectionDisabled()
                               TextField("仓库 owner/repo", text: $sync.repo)
