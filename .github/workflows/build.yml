@@ -3296,6 +3296,7 @@ jobs:
           //
           //  ContentView.swift
           //  底部三个选项卡：跑单 / 轨迹 / 设置（全部本地，不联网、不共享）
+          //  版式：整页白底 + 黄色主卡 + 白色圆角卡片 + 悬浮胶囊底栏
           //
 
           import SwiftUI
@@ -3326,7 +3327,7 @@ jobs:
 
                       DidaTabBar(sel: $tab)
                   }
-                  .background(linkYellow)
+                  .background(Color.white)
                   .onAppear {
                       manager.refreshNow()
                       if deepKeepAlive && !loc.isRunning { loc.start() }
@@ -3340,7 +3341,39 @@ jobs:
               }
           }
 
-          // MARK: - 底部胶囊导航（LinkUp 那种）
+          // MARK: - 卡片容器
+
+          struct DidaCard<Content: View>: View {
+              var pad: CGFloat
+              let content: Content
+
+              init(pad: CGFloat = 16, @ViewBuilder content: () -> Content) {
+                  self.pad = pad
+                  self.content = content()
+              }
+
+              var body: some View {
+                  content
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                      .padding(pad)
+                      .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                      .overlay(
+                          RoundedRectangle(cornerRadius: 22, style: .continuous)
+                              .stroke(Color(white: 0.92), lineWidth: 1)
+                      )
+              }
+          }
+
+          struct CardTitle: View {
+              let text: String
+              var body: some View {
+                  Text(text)
+                      .font(.system(size: 12, weight: .bold))
+                      .foregroundStyle(Color(white: 0.45))
+              }
+          }
+
+          // MARK: - 底部胶囊导航
 
           struct DidaTabBar: View {
               @Binding var sel: Int
@@ -3362,12 +3395,12 @@ jobs:
                                   Text(items[i].1)
                                       .font(.system(size: 9, weight: .bold))
                               }
-                              .foregroundStyle(sel == i ? didaInk : Color(white: 0.55))
+                              .foregroundStyle(sel == i ? didaInk : Color(white: 0.6))
                               .frame(maxWidth: .infinity)
                               .padding(.vertical, 6)
                               .background(
                                   RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                      .fill(sel == i ? linkYellow.opacity(0.35) : Color.clear)
+                                      .fill(sel == i ? didaYellow.opacity(0.55) : Color.clear)
                               )
                           }
                           .buttonStyle(.plain)
@@ -3375,9 +3408,14 @@ jobs:
                   }
                   .padding(6)
                   .background(Color.white, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                  .overlay(
+                      RoundedRectangle(cornerRadius: 24, style: .continuous)
+                          .stroke(Color(white: 0.92), lineWidth: 1)
+                  )
                   .padding(.horizontal, 14)
                   .padding(.top, 6)
                   .padding(.bottom, 4)
+                  .background(Color.white)
               }
           }
 
@@ -3394,112 +3432,143 @@ jobs:
 
               var body: some View {
                   NavigationStack {
-                      Form {
-                          moneySection
-                          planSection
-                          orderSection
-                          startSection
-                          priceSection
-                          rateSection
-                          statusSection
+                      ScrollView {
+                          VStack(spacing: 14) {
+                              heroCard
+                              planCard
+                              orderCard
+                              startCard
+                              priceCard
+                              rateCard
+                              statusCard
+                              Text("只存这台手机上，不上传。")
+                                  .font(.system(size: 11))
+                                  .foregroundStyle(Color(white: 0.6))
+                                  .padding(.top, 2)
+                                  .padding(.bottom, 8)
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 6)
                       }
+                      .background(Color.white)
                       .navigationTitle("跑单")
                       .navigationBarTitleDisplayMode(.inline)
                   }
               }
 
-              private var moneySection: some View {
-                  Section {
+              private var heroCard: some View {
+                  VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v9.9 · 本地版").font(.caption2.weight(.bold)).foregroundStyle(didaInk.opacity(0.75))
-                          Text("只存本机 · 不连网").font(.caption2).foregroundStyle(didaInk.opacity(0.55))
+                          Text("v9.9 · 本地版")
+                              .font(.system(size: 11, weight: .black))
+                          Text("只存本机 · 不连网")
+                              .font(.system(size: 11, weight: .semibold))
+                              .opacity(0.55)
                           Spacer(minLength: 0)
                       }
-                      VStack(alignment: .leading, spacing: 2) {
-                          Text(isWorking ? "预计收入" : "还没上班")
-                              .font(.footnote)
-                              .foregroundStyle(.secondary)
-                          Text("¥" + String(format: "%.2f", manager.earned))
-                              .font(.system(size: 44, weight: .black, design: .rounded))
-                              .monospacedDigit()
-                              .foregroundStyle(didaInk)
-                          Text("已入账 ¥" + String(format: "%.2f", manager.booked))
-                              .font(.footnote)
-                              .foregroundStyle(.secondary)
-                          Text("本次 " + String(manager.sessionOrders) + " 单 · 今日 " + String(manager.orders) + " 单")
-                              .font(.footnote)
-                              .foregroundStyle(.secondary)
-                      }
-                      .padding(.vertical, 6)
+                      Spacer(minLength: 6)
+                      Text(isWorking ? "预计收入" : "还没上班")
+                          .font(.system(size: 13, weight: .semibold))
+                          .opacity(0.6)
+                      Text("¥" + String(format: "%.2f", manager.earned))
+                          .font(.system(size: 48, weight: .black, design: .rounded))
+                          .monospacedDigit()
+                      Text("已入账 ¥" + String(format: "%.2f", manager.booked)
+                           + "　本次 " + String(manager.sessionOrders) + " 单 · 今日 " + String(manager.orders) + " 单")
+                          .font(.system(size: 12, weight: .semibold))
+                          .opacity(0.62)
                   }
-                  .listRowBackground(didaYellow)
+                  .foregroundStyle(didaInk)
+                  .padding(18)
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .background(didaYellow, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
               }
 
-              private var planSection: some View {
-                  Section {
-                      NavigationLink {
-                          PlanView()
-                      } label: {
+              private var planCard: some View {
+                  NavigationLink {
+                      PlanView()
+                  } label: {
+                      DidaCard {
                           HStack(spacing: 12) {
-                              Image(systemName: "chart.pie.fill")
-                                  .font(.title3)
-                                  .foregroundStyle(Color.orange)
-                              VStack(alignment: .leading, spacing: 2) {
-                                  Text("开销计划").font(.headline)
+                              ZStack {
+                                  RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                      .fill(Color.orange.opacity(0.14))
+                                      .frame(width: 44, height: 44)
+                                  Image(systemName: "chart.pie.fill")
+                                      .font(.system(size: 18, weight: .bold))
+                                      .foregroundStyle(Color.orange)
+                              }
+                              VStack(alignment: .leading, spacing: 3) {
+                                  Text("开销计划")
+                                      .font(.system(size: 15, weight: .bold))
+                                      .foregroundStyle(didaInk)
                                   Text("每月固定 ¥" + String(format: "%.0f", plan.monthlyBills)
                                        + " · 可支配池 ¥" + String(format: "%.1f", plan.pool))
-                                      .font(.caption)
-                                      .foregroundStyle(.secondary)
+                                      .font(.system(size: 11))
+                                      .foregroundStyle(Color(white: 0.48))
                               }
                               Spacer(minLength: 0)
-                              Text("去看看").font(.caption).foregroundStyle(Color.orange)
-                              Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                              Image(systemName: "chevron.right")
+                                  .font(.system(size: 12, weight: .bold))
+                                  .foregroundStyle(Color(white: 0.72))
                           }
+                          .padding(.vertical, 2)
                       }
-                  } footer: {
-                      Text("今天的钱怎么分、心愿还差几天，点进去看。")
-                          .font(.footnote)
+                  }
+                  .buttonStyle(.plain)
+              }
+
+              private var orderCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 12) {
+                          CardTitle(text: "记单")
+                          Button {
+                              manager.recordOrder()
+                          } label: {
+                              HStack {
+                                  Image(systemName: "plus.circle.fill")
+                                  Text("接到一单").font(.system(size: 15, weight: .bold))
+                                  Spacer()
+                                  Text("+¥" + String(format: "%.2f", manager.unitPrice()))
+                                      .font(.system(size: 15, weight: .bold))
+                                      .monospacedDigit()
+                              }
+                              .foregroundStyle(Color.white)
+                              .padding(.vertical, 14)
+                              .padding(.horizontal, 16)
+                              .frame(maxWidth: .infinity)
+                              .background(
+                                  (isWorking ? Color.orange : Color(white: 0.85)),
+                                  in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                              )
+                          }
+                          .buttonStyle(.plain)
+                          .disabled(!isWorking)
+
+                          Button {
+                              manager.undoOrder()
+                          } label: {
+                              Text("点错了 · 撤销一单")
+                                  .font(.system(size: 13, weight: .semibold))
+                                  .foregroundStyle(isWorking && manager.orders > 0 ? Color.orange : Color(white: 0.7))
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 10)
+                                  .background(Color(white: 0.96), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                          }
+                          .buttonStyle(.plain)
+                          .disabled(!isWorking || manager.orders == 0)
+
+                          Text(isWorking
+                               ? "点一次入账 " + String(format: "%.2f", manager.unitPrice()) + " 元。锁屏和灵动岛也能直接点。"
+                               : "先点下面的上班，灵动岛出现后就能记单了。")
+                              .font(.system(size: 11))
+                              .foregroundStyle(Color(white: 0.5))
+                      }
                   }
               }
 
-              private var orderSection: some View {
-                  Section {
-                      Button {
-                          manager.recordOrder()
-                      } label: {
-                          HStack {
-                              Image(systemName: "plus.circle.fill")
-                              Text("接到一单").font(.headline)
-                              Spacer()
-                              Text("+¥" + String(format: "%.2f", manager.unitPrice()))
-                                  .font(.headline)
-                                  .monospacedDigit()
-                          }
-                          .frame(maxWidth: .infinity)
-                          .padding(.vertical, 10)
-                          .foregroundStyle(Color.white)
-                      }
-                      .listRowBackground(isWorking ? Color.orange : Color.gray.opacity(0.35))
-                      .disabled(!isWorking)
-
-                      Button(role: .destructive) {
-                          manager.undoOrder()
-                      } label: {
-                          Text("点错了 · 撤销一单").frame(maxWidth: .infinity)
-                      }
-                      .disabled(!isWorking || manager.orders == 0)
-                  } header: {
-                      Text("记单")
-                  } footer: {
-                      Text(isWorking
-                           ? "点一次入账 " + String(format: "%.2f", manager.unitPrice()) + " 元。锁屏和灵动岛也能直接点。"
-                           : "先点下面的上班，灵动岛出现后就能记单了。")
-                          .font(.footnote)
-                  }
-              }
-
-              private var startSection: some View {
-                  Section {
+              private var startCard: some View {
+                  VStack(spacing: 8) {
                       Button {
                           if isWorking {
                               Task { await manager.stop() }
@@ -3513,67 +3582,109 @@ jobs:
                           }
                       } label: {
                           Text(isWorking ? "下班 · 收起灵动岛" : "上班 · 开灵动岛")
+                              .font(.system(size: 16, weight: .black))
+                              .foregroundStyle(Color.white)
                               .frame(maxWidth: .infinity)
-                              .font(.headline)
+                              .padding(.vertical, 15)
+                              .background(
+                                  (isWorking ? Color(white: 0.55) : Color.orange),
+                                  in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                              )
                       }
-                      .buttonStyle(.borderedProminent)
-                      .tint(isWorking ? Color.gray : Color.orange)
-                  } footer: {
+                      .buttonStyle(.plain)
                       Text(isWorking
                            ? "时间在走、金额就在涨。单次最长 8 小时，跑满要重新点一次上班。"
                            : "上班后灵动岛显示当前应收入，接到单点岛上的按钮就能入账。")
-                          .font(.footnote)
+                          .font(.system(size: 11))
+                          .foregroundStyle(Color(white: 0.5))
+                          .multilineTextAlignment(.center)
                   }
               }
 
-              private var priceSection: some View {
-                  Section("计价") {
-                      numberRow("起步价（元/单）", value: $basePrice, placeholder: "2.5")
-                      numberRow("目标收入（元/天）", value: $targetIncome, placeholder: "180")
-                  }
-              }
-
-              private var rateSection: some View {
-                  Section("单价倍率") {
-                      Text("倍率只作用于「预计收入」，不影响每单单价。")
-                      Text("早高峰 7–9 点 ×1.35　午高峰 11–13:30 ×1.40")
-                      Text("晚高峰 17–20 点 ×1.45　夜高峰 20–22 点 ×1.20")
-                      Text("其余时段 ×1.00；每单单价固定 = 起步价")
-                  }
-                  .font(.footnote)
-                  .foregroundStyle(.secondary)
-              }
-
-              private var statusSection: some View {
-                  Section {
-                      HStack {
-                          Text("实时活动")
-                          Spacer()
-                          Text(manager.isRunning ? "运行中 · \(manager.activityCount) 个" : "未开启")
-                              .foregroundStyle(manager.isRunning ? Color.orange : Color.secondary)
-                      }
-                      HStack {
-                          Text("最后动作")
-                          Spacer()
-                          Text(manager.lastEvent).foregroundStyle(.secondary)
-                      }
-                      HStack {
-                          Text("最后刷新")
-                          Spacer()
-                          TimelineView(.periodic(from: .now, by: 1)) { _ in
-                              Text(pushAgoText)
-                                  .monospacedDigit()
-                                  .foregroundStyle(pushAgoColor)
+              private var priceCard: some View {
+                  DidaCard {
+                      VStack(spacing: 0) {
+                          CardTitle(text: "计价").frame(maxWidth: .infinity, alignment: .leading)
+                          HStack {
+                              Text("起步价（元/单）").font(.system(size: 14))
+                              Spacer()
+                              TextField("2.5", value: $basePrice, format: .number)
+                                  .multilineTextAlignment(.trailing)
+                                  .keyboardType(.decimalPad)
+                                  .frame(width: 90)
+                                  .font(.system(size: 14, weight: .semibold))
                           }
+                          .padding(.vertical, 12)
+                          Divider().opacity(0.5)
+                          HStack {
+                              Text("目标收入（元/天）").font(.system(size: 14))
+                              Spacer()
+                              TextField("180", value: $targetIncome, format: .number)
+                                  .multilineTextAlignment(.trailing)
+                                  .keyboardType(.decimalPad)
+                                  .frame(width: 90)
+                                  .font(.system(size: 14, weight: .semibold))
+                          }
+                          .padding(.vertical, 12)
                       }
-                      if let err = manager.lastError {
-                          Text(err).font(.footnote).foregroundStyle(.red)
-                      }
-                  } header: {
-                      Text("状态")
-                  } footer: {
-                      Text("岛没出来时，这行会写清原因。").font(.footnote)
                   }
+              }
+
+              private var rateCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 6) {
+                          CardTitle(text: "单价倍率")
+                          Text("倍率只作用于「预计收入」，不影响每单单价。")
+                          Text("早高峰 7–9 点 ×1.35　午高峰 11–13:30 ×1.40")
+                          Text("晚高峰 17–20 点 ×1.45　夜高峰 20–22 点 ×1.20")
+                          Text("其余时段 ×1.00；每单单价固定 = 起步价")
+                      }
+                      .font(.system(size: 12))
+                      .foregroundStyle(Color(white: 0.45))
+                  }
+              }
+
+              private var statusCard: some View {
+                  DidaCard {
+                      VStack(spacing: 0) {
+                          CardTitle(text: "状态").frame(maxWidth: .infinity, alignment: .leading)
+                          row("实时活动", value: manager.isRunning ? "运行中 · \(manager.activityCount) 个" : "未开启",
+                              color: manager.isRunning ? .orange : Color(white: 0.45))
+                          row("最后动作", value: manager.lastEvent, color: Color(white: 0.45))
+                          HStack {
+                              Text("最后刷新").font(.system(size: 14))
+                              Spacer()
+                              TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                  Text(pushAgoText)
+                                      .monospacedDigit()
+                                      .font(.system(size: 13, weight: .semibold))
+                                      .foregroundStyle(pushAgoColor)
+                              }
+                          }
+                          .padding(.vertical, 11)
+                          if let err = manager.lastError {
+                              Text(err).font(.system(size: 11)).foregroundStyle(.red)
+                                  .frame(maxWidth: .infinity, alignment: .leading)
+                          }
+                          Text("岛没出来时，这行会写清原因。")
+                              .font(.system(size: 11))
+                              .foregroundStyle(Color(white: 0.55))
+                              .frame(maxWidth: .infinity, alignment: .leading)
+                      }
+                  }
+              }
+
+              private func row(_ title: String, value: String, color: Color) -> some View {
+                  HStack {
+                      Text(title).font(.system(size: 14))
+                      Spacer(minLength: 8)
+                      Text(value)
+                          .font(.system(size: 13, weight: .semibold))
+                          .foregroundStyle(color)
+                          .lineLimit(1)
+                          .truncationMode(.middle)
+                  }
+                  .padding(.vertical, 11)
               }
 
               private var pushAgoText: String {
@@ -3586,17 +3697,7 @@ jobs:
 
               private var pushAgoColor: Color {
                   guard let t = manager.lastPushAt else { return .red }
-                  return Date().timeIntervalSince(t) > 45 ? .red : .secondary
-              }
-
-              private func numberRow(_ title: String, value: Binding<Double>, placeholder: String) -> some View {
-                  HStack {
-                      Text(title)
-                      Spacer()
-                      TextField(placeholder, value: value, format: .number)
-                          .multilineTextAlignment(.trailing)
-                          .keyboardType(.decimalPad)
-                  }
+                  return Date().timeIntervalSince(t) > 45 ? .red : Color(white: 0.45)
               }
           }
 
@@ -3604,66 +3705,95 @@ jobs:
 
           struct TrackTab: View {
               @StateObject private var track = TrackStore.shared
-              @StateObject private var manager = LiveActivityManager.shared
 
               var body: some View {
                   NavigationStack {
-                      Form {
-                          Section {
+                      ScrollView {
+                          VStack(spacing: 14) {
                               NavigationLink {
                                   RoutePage()
                               } label: {
-                                  ZStack(alignment: .bottomTrailing) {
+                                  VStack(alignment: .leading, spacing: 10) {
                                       RouteMapView(points: track.points, stops: track.stops, interactive: false)
-                                          .frame(height: 210)
-                                          .clipShape(RoundedRectangle(cornerRadius: 12))
-                                      Text("看完整轨迹 ›")
-                                          .font(.caption2.weight(.bold))
-                                          .foregroundStyle(Color.white)
-                                          .padding(.horizontal, 9)
-                                          .padding(.vertical, 5)
-                                          .background(Color.black.opacity(0.55), in: Capsule())
-                                          .padding(8)
+                                          .frame(height: 200)
+                                          .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                      HStack {
+                                          Text("看完整轨迹")
+                                              .font(.system(size: 14, weight: .bold))
+                                              .foregroundStyle(didaInk)
+                                          Spacer()
+                                          Image(systemName: "chevron.right")
+                                              .font(.system(size: 12, weight: .bold))
+                                              .foregroundStyle(Color(white: 0.72))
+                                      }
+                                  }
+                                  .padding(12)
+                                  .background(Color.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                                  .overlay(
+                                      RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                          .stroke(Color(white: 0.92), lineWidth: 1)
+                                  )
+                              }
+                              .buttonStyle(.plain)
+
+                              DidaCard {
+                                  VStack(spacing: 0) {
+                                      HStack {
+                                          Text("今日里程").font(.system(size: 14))
+                                          Spacer()
+                                          Text(track.kmText + " 公里")
+                                              .font(.system(size: 15, weight: .bold))
+                                              .monospacedDigit()
+                                              .foregroundStyle(Color.orange)
+                                      }
+                                      .padding(.vertical, 11)
+                                      Divider().opacity(0.5)
+                                      HStack {
+                                          Text("停留").font(.system(size: 14))
+                                          Spacer()
+                                          Text(track.stops.isEmpty ? "还没停过" : track.stopCountText)
+                                              .font(.system(size: 14, weight: .semibold))
+                                              .foregroundStyle(track.stops.isEmpty ? Color(white: 0.45) : Color.blue)
+                                      }
+                                      .padding(.vertical, 11)
+                                      Divider().opacity(0.5)
+                                      HStack {
+                                          Text("轨迹点").font(.system(size: 14))
+                                          Spacer()
+                                          Text("\(track.points.count) 个")
+                                              .font(.system(size: 14, weight: .semibold))
+                                              .foregroundStyle(Color(white: 0.45))
+                                      }
+                                      .padding(.vertical, 11)
                                   }
                               }
-                              .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-                          }
 
-                          Section {
-                              HStack {
-                                  Text("今日里程")
-                                  Spacer()
-                                  Text(track.kmText + " 公里")
-                                      .monospacedDigit()
-                                      .foregroundStyle(Color.orange)
-                              }
-                              HStack {
-                                  Text("停留")
-                                  Spacer()
-                                  Text(track.stops.isEmpty ? "还没停过" : track.stopCountText)
-                                      .monospacedDigit()
-                                      .foregroundStyle(track.stops.isEmpty ? Color.secondary : Color.blue)
-                              }
-                              HStack {
-                                  Text("轨迹点")
-                                  Spacer()
-                                  Text("\(track.points.count) 个")
-                                      .monospacedDigit()
-                                      .foregroundStyle(.secondary)
-                              }
-                              Button(role: .destructive) {
+                              Button {
                                   track.clear()
                               } label: {
                                   Text("清空今天的轨迹")
+                                      .font(.system(size: 14, weight: .semibold))
+                                      .foregroundStyle(track.points.isEmpty ? Color(white: 0.7) : Color.red)
+                                      .frame(maxWidth: .infinity)
+                                      .padding(.vertical, 14)
+                                      .background(Color.white, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                      .overlay(
+                                          RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                              .stroke(Color(white: 0.92), lineWidth: 1)
+                                      )
                               }
+                              .buttonStyle(.plain)
                               .disabled(track.points.isEmpty)
-                          } header: {
-                              Text("今天这一趟")
-                          } footer: {
+
                               Text("上班后自动记，锁屏、装兜里也在记。只存在这台手机上；每天零点自动清空重记。")
-                                  .font(.footnote)
+                                  .font(.system(size: 11))
+                                  .foregroundStyle(Color(white: 0.55))
+                                  .padding(.bottom, 8)
                           }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 6)
                       }
+                      .background(Color.white)
                       .navigationTitle("轨迹")
                       .navigationBarTitleDisplayMode(.inline)
                   }
@@ -3678,59 +3808,67 @@ jobs:
 
               var body: some View {
                   NavigationStack {
-                      Form {
-                          keepSection
-                          networkSection
+                      ScrollView {
+                          VStack(spacing: 14) {
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 10) {
+                                      CardTitle(text: "后台")
+                                      Toggle(isOn: $deepKeepAlive) {
+                                          VStack(alignment: .leading, spacing: 2) {
+                                              Text("深度保活（定位常驻）").font(.system(size: 14, weight: .semibold))
+                                              Text(loc.statusText)
+                                                  .font(.system(size: 11))
+                                                  .foregroundStyle(Color(white: 0.5))
+                                          }
+                                      }
+                                      .onChange(of: deepKeepAlive) { on in
+                                          if on { loc.start() } else { loc.stop() }
+                                      }
+                                      if loc.needAlwaysHint {
+                                          Button {
+                                              openAppSettings()
+                                          } label: {
+                                              HStack(spacing: 6) {
+                                                  Image(systemName: "exclamationmark.triangle.fill")
+                                                  Text("定位还没设成「始终」→ 去设置")
+                                                      .font(.system(size: 13, weight: .semibold))
+                                                  Spacer(minLength: 0)
+                                                  Image(systemName: "chevron.right").font(.system(size: 11, weight: .bold))
+                                              }
+                                              .foregroundStyle(.red)
+                                          }
+                                          .buttonStyle(.plain)
+                                      }
+                                      Text("灵动岛的钱只有 App 在后台活着时才涨。定位必须在设置里选「始终」，只选“使用 App 时允许”一锁屏就停。")
+                                          .font(.system(size: 11))
+                                          .foregroundStyle(Color(white: 0.55))
+                                  }
+                              }
+
+                              DidaCard {
+                                  VStack(spacing: 0) {
+                                      CardTitle(text: "关于").frame(maxWidth: .infinity, alignment: .leading)
+                                      HStack {
+                                          Text("App 版本").font(.system(size: 14))
+                                          Spacer()
+                                          Text("v9.9").font(.system(size: 14, weight: .semibold))
+                                              .foregroundStyle(Color(white: 0.45))
+                                      }
+                                      .padding(.vertical, 11)
+                                      Text("滴答到账 · 本地记账 · 不联网 · 三个选项卡")
+                                          .font(.system(size: 11))
+                                          .foregroundStyle(Color(white: 0.55))
+                                          .frame(maxWidth: .infinity, alignment: .leading)
+                                  }
+                              }
+                              Spacer(minLength: 8)
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 6)
                       }
+                      .background(Color.white)
                       .navigationTitle("设置")
                       .navigationBarTitleDisplayMode(.inline)
-                  }
-              }
-
-              private var keepSection: some View {
-                  Section {
-                      Toggle(isOn: $deepKeepAlive) {
-                          VStack(alignment: .leading, spacing: 2) {
-                              Text("深度保活（定位常驻）")
-                              Text(loc.statusText).font(.caption).foregroundStyle(.secondary)
-                          }
-                      }
-                      .onChange(of: deepKeepAlive) { on in
-                          if on { loc.start() } else { loc.stop() }
-                      }
-                      if loc.needAlwaysHint {
-                          Button {
-                              openAppSettings()
-                          } label: {
-                              HStack {
-                                  Image(systemName: "exclamationmark.triangle.fill")
-                                  Text("定位还没设成「始终」→ 去设置").font(.subheadline.weight(.semibold))
-                                  Spacer()
-                                  Image(systemName: "chevron.right").font(.caption)
-                              }
-                              .foregroundStyle(.red)
-                          }
-                      }
-                  } header: {
-                      Text("后台")
-                  } footer: {
-                      Text("灵动岛的钱只有 App 在后台活着时才涨。定位必须在设置里选「始终」，只选“使用 App 时允许”一锁屏就停。")
-                          .font(.footnote)
-                  }
-              }
-
-              private var networkSection: some View {
-                  Section {
-                      HStack {
-                          Text("App 版本")
-                          Spacer()
-                          Text("v9.9").foregroundStyle(.secondary)
-                      }
-                      Text("滴答到账 · 本地记账 · 不联网 · 三个选项卡")
-                          .font(.caption2)
-                          .foregroundStyle(.secondary)
-                  } header: {
-                      Text("关于")
                   }
               }
 
@@ -3739,14 +3877,6 @@ jobs:
                       UIApplication.shared.open(url)
                   }
               }
-          }
-
-          func gapText(_ d: Date?) -> String {
-              guard let d = d else { return "—" }
-              let s = Int(Date().timeIntervalSince(d))
-              if s < 60 { return "\(s) 秒" }
-              if s < 3600 { return "\(s / 60) 分钟" }
-              return "\(s / 3600) 小时"
           }
 
           #Preview {
