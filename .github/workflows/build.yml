@@ -2028,6 +2028,276 @@ jobs:
               }
           }
           SWIFT_Q
+          mkdir -p $(dirname App/UsageBoard.swift)
+          cat > App/UsageBoard.swift <<'SWIFT_R'
+          //
+          //  UsageBoard.swift
+          //  看安卓那边的「滴答站长 · 本机」：现在在用啥应用、每个应用用了多久。
+          //  数据是安卓每 3 分钟写进仓库 usage/<设备名>.json 的，这里读出来显示。
+          //
+
+          import SwiftUI
+
+          struct UsageAppUse: Identifiable {
+              let id = UUID()
+              var app: String
+              var seconds: Int
+              var opens: Int
+          }
+
+          struct UsageDevice: Identifiable {
+              var id: String { name + "|" + day }
+              var name: String
+              var day: String
+              var using: Bool
+              var screenOn: Bool
+              var unlocked: Bool
+              var currentApp: String
+              var currentMinutes: Int
+              var onPhoneSeconds: Int
+              var screenSeconds: Int
+              var apps: [UsageAppUse]
+              var updatedAt: Date
+              var online: Bool { Date().timeIntervalSince(updatedAt) < 300 }
+          }
+
+          private struct RawApp: Codable {
+              var pkg: String?
+              var app: String?
+              var seconds: Int?
+              var opens: Int?
+          }
+
+          private struct RawCurrent: Codable {
+              var pkg: String?
+              var app: String?
+              var minutes: Int?
+          }
+
+          private struct RawDevice: Codable {
+              var name: String?
+              var day: String?
+              var updatedAt: Double?
+              var screenOn: Bool?
+              var unlocked: Bool?
+              var using: Bool?
+              var onPhoneSeconds: Int?
+              var screenSeconds: Int?
+              var current: RawCurrent?
+              var apps: [RawApp]?
+          }
+
+          @MainActor
+          final class UsageBoard: ObservableObject {
+              static let shared = UsageBoard()
+
+              @Published var devices: [UsageDevice] = []
+              @Published var loading = false
+              @Published var error = ""
+              @Published var lastAt: Date? = nil
+
+              private init() {}
+
+              private var repo: String { SyncRemote.shared.repo }
+              private var token: String { SyncRemote.shared.token }
+
+              private var headers: [String: String] {
+                  var h = ["Accept": "application/vnd.github+json",
+                           "X-GitHub-Api-Version": "2022-11-28"]
+                  if !token.isEmpty { h["Authorization"] = "Bearer \(token)" }
+                  return h
+              }
+
+              func refresh() {
+                  if loading { return }
+                  loading = true
+                  Task {
+                      defer { Task { @MainActor in self.loading = false } }
+                      do {
+                          let list = try await fetchList()
+                          var out: [UsageDevice] = []
+                          for item in list {
+                              if let d = try? await fetchOne(item.0, item.1) {
+                                  out.append(d)
+                              }
+                          }
+                          out.sort { $0.updatedAt > $1.updatedAt }
+                          await MainActor.run {
+                              self.devices = out
+                              self.error = out.isEmpty ? "usage/ 里还没有手机数据（安卓那边要先授权并回传一次）" : ""
+                              self.lastAt = Date()
+                          }
+                      } catch {
+                          await MainActor.run { self.error = "读不到：" + error.localizedDescription }
+                      }
+                  }
+              }
+
+              /// 目录：优先 api.github.com（有 token 更稳），失败再试 GitHub 网页
+              private func fetchList() async throws -> [(String, String)] {
+                  let r = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+                  guard let url = URL(string: "https://api.github.com/repos/\(r)/contents/usage") else {
+                      throw NSError(domain: "usage", code: 1, userInfo: [NSLocalizedDescriptionKey: "仓库没填对"])
+                  }
+                  var req = URLRequest(url: url)
+                  req.timeoutInterval = 15
+                  headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+                  let (data, resp) = try await URLSession.shared.data(for: req)
+                  let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                  if code == 404 { return [] }
+                  guard code == 200 else {
+                      throw NSError(domain: "usage", code: code,
+                                    userInfo: [NSLocalizedDescriptionKey: "HTTP \(code)"])
+                  }
+                  let arr = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
+                  var out: [(String, String)] = []
+                  for o in arr {
+                      guard let name = o["name"] as? String, name.hasSuffix(".json") else { continue }
+                      let dl = o["download_url"] as? String ?? ""
+                      out.append((name, dl))
+                  }
+                  return out
+              }
+
+              private func fetchOne(_ file: String, _ downloadURL: String) async throws -> UsageDevice {
+                  var data: Data? = nil
+                  if let u = URL(string: downloadURL) {
+                      var req = URLRequest(url: u)
+                      req.timeoutInterval = 12
+                      if let (d, r) = try? await URLSession.shared.data(for: req),
+                         (r as? HTTPURLResponse)?.statusCode == 200 {
+                          data = d
+                      }
+                  }
+                  if data == nil {
+                      let r = repo.trimmingCharacters(in: .whitespacesAndNewlines)
+                      let url = URL(string: "https://api.github.com/repos/\(r)/contents/usage/\(file)")!
+                      var req = URLRequest(url: url)
+                      req.timeoutInterval = 15
+                      headers.forEach { req.setValue($1, forHTTPHeaderField: $0) }
+                      let (d, resp) = try await URLSession.shared.data(for: req)
+                      guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                          throw NSError(domain: "usage", code: 2, userInfo: [NSLocalizedDescriptionKey: "单文件读不到"])
+                      }
+                      let obj = try JSONSerialization.jsonObject(with: d) as? [String: Any] ?? [:]
+                      let b64 = (obj["content"] as? String ?? "").replacingOccurrences(of: "\n", with: "")
+                      data = Data(base64Encoded: b64)
+                  }
+                  guard let raw = data else { throw NSError(domain: "usage", code: 3, userInfo: nil) }
+                  let d = try JSONDecoder().decode(RawDevice.self, from: raw)
+                  let ms = d.updatedAt ?? 0
+                  return UsageDevice(
+                      name: d.name ?? file.replacingOccurrences(of: ".json", with: ""),
+                      day: d.day ?? "",
+                      using: d.using ?? false,
+                      screenOn: d.screenOn ?? false,
+                      unlocked: d.unlocked ?? false,
+                      currentApp: d.current?.app ?? "",
+                      currentMinutes: d.current?.minutes ?? 0,
+                      onPhoneSeconds: d.onPhoneSeconds ?? 0,
+                      screenSeconds: d.screenSeconds ?? 0,
+                      apps: (d.apps ?? []).map {
+                          UsageAppUse(app: $0.app ?? ($0.pkg ?? "?"), seconds: $0.seconds ?? 0, opens: $0.opens ?? 0)
+                      },
+                      updatedAt: Date(timeIntervalSince1970: ms / 1000.0)
+                  )
+              }
+          }
+
+          func durText(_ sec: Int) -> String {
+              if sec <= 0 { return "0 分" }
+              let h = sec / 3600
+              let m = (sec % 3600) / 60
+              return h > 0 ? "\(h) 小时 \(m) 分" : "\(m) 分"
+          }
+
+          func agoText(_ t: Date) -> String {
+              let s = Int(Date().timeIntervalSince(t))
+              if s < 60 { return "刚刚" }
+              if s < 3600 { return "\(s / 60) 分钟前" }
+              if s < 86400 { return "\(s / 3600) 小时前" }
+              return "\(s / 86400) 天前"
+          }
+
+          struct UsageView: View {
+              @StateObject private var board = UsageBoard.shared
+
+              var body: some View {
+                  List {
+                      if !board.error.isEmpty {
+                          Section {
+                              Text(board.error).font(.footnote).foregroundStyle(.secondary)
+                          }
+                      }
+                      ForEach(board.devices) { d in
+                          Section {
+                              HStack {
+                                  Text("现在")
+                                  Spacer()
+                                  Text(d.using ? (d.currentApp.isEmpty ? "亮着" : d.currentApp) : (d.screenOn ? "锁屏" : "屏幕黑着"))
+                                      .foregroundStyle(d.using ? Color.orange : Color.secondary)
+                                      .fontWeight(.semibold)
+                              }
+                              if d.using && d.currentMinutes > 0 {
+                                  HStack {
+                                      Text("这一轮")
+                                      Spacer()
+                                      Text("\(d.currentMinutes) 分钟").monospacedDigit()
+                                  }
+                              }
+                              HStack {
+                                  Text("亮屏"); Spacer()
+                                  Text(durText(d.screenSeconds)).monospacedDigit()
+                              }
+                              HStack {
+                                  Text("手机在手"); Spacer()
+                                  Text(durText(d.onPhoneSeconds)).monospacedDigit().foregroundStyle(.orange)
+                              }
+                              ForEach(d.apps.prefix(8)) { a in
+                                  HStack {
+                                      Text(a.app)
+                                      Spacer()
+                                      Text(durText(a.seconds)).monospacedDigit().foregroundStyle(.secondary)
+                                  }
+                              }
+                          } header: {
+                              HStack {
+                                  Circle().fill(d.online ? Color.green : Color.gray).frame(width: 7, height: 7)
+                                  Text(d.name + (d.day.isEmpty ? "" : " · " + d.day))
+                              }
+                          } footer: {
+                              Text("最后回传：" + agoText(d.updatedAt))
+                          }
+                      }
+                      if board.devices.isEmpty && board.error.isEmpty {
+                          Section {
+                              Text(board.loading ? "正在读…" : "还没读到数据")
+                                  .font(.footnote).foregroundStyle(.secondary)
+                          }
+                      }
+                      Section {
+                          Button {
+                              board.refresh()
+                          } label: {
+                              Text(board.loading ? "刷新中…" : "刷新")
+                          }
+                      } footer: {
+                          Text("数据来自安卓「滴答站长 · 本机」，它每 3 分钟往仓库 usage/ 里写一次。这里每 10 秒自动读一次。")
+                              .font(.footnote)
+                      }
+                  }
+                  .navigationTitle("手机使用")
+                  .navigationBarTitleDisplayMode(.inline)
+                  .task {
+                      board.refresh()
+                      while !Task.isCancelled {
+                          try? await Task.sleep(nanoseconds: 10_000_000_000)
+                          board.refresh()
+                      }
+                  }
+              }
+          }
+          SWIFT_R
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -2061,7 +2331,7 @@ jobs:
                       Form {
                           Section {
                               HStack {
-                                  Text("v9.1 · 打开即连").font(.caption2.weight(.bold)).foregroundStyle(.orange)
+                                  Text("v9.2 · 打开即连 · 手机使用").font(.caption2.weight(.bold)).foregroundStyle(.orange)
                                   Text("预计 · 轨迹 · 停留 · 开销").font(.caption2).foregroundStyle(.secondary)
                                   Spacer(minLength: 0)
                               }
@@ -2200,6 +2470,30 @@ jobs:
                               Text("跑单轨迹")
                           } footer: {
                               Text("点上班后会自动记，锁屏、装兜里也在记。只存在这台手机上，不上传；每天零点自动清空重记。")
+                                  .font(.footnote)
+                          }
+
+                          Section {
+                              NavigationLink {
+                                  UsageView()
+                              } label: {
+                                  HStack(spacing: 12) {
+                                      Image(systemName: "iphone.gen3")
+                                          .font(.title3)
+                                          .foregroundStyle(.blue)
+                                      VStack(alignment: .leading, spacing: 2) {
+                                          Text("手机使用")
+                                          Text("安卓那边现在在用啥、用了多久")
+                                              .font(.caption2)
+                                              .foregroundStyle(.secondary)
+                                      }
+                                      Spacer()
+                                  }
+                              }
+                          } header: {
+                              Text("看别人手机")
+                          } footer: {
+                              Text("安卓「滴答站长 · 本机」每 3 分钟把使用情况写到仓库 usage/ 里，这里直接读，不用连手机。")
                                   .font(.footnote)
                           }
 
