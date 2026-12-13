@@ -1123,6 +1123,45 @@ jobs:
               // MARK: - 增删
 
               func addBill(_ b: Bill) { bills.append(b); save() }
+
+              func updateBill(_ b: Bill) {
+                  if let i = bills.firstIndex(where: { $0.id == b.id }) {
+                      bills[i] = b
+                      save()
+                  }
+              }
+
+              func deleteBill(_ id: UUID) {
+                  bills.removeAll { $0.id == id }
+                  save()
+              }
+
+              func updateWish(_ w: Wish) {
+                  if let i = wishes.firstIndex(where: { $0.id == w.id }) {
+                      wishes[i] = w
+                      save()
+                  }
+              }
+
+              func deleteWish(_ id: UUID) {
+                  wishes.removeAll { $0.id == id }
+                  save()
+              }
+
+              /// 调整心愿顺位（-1 上移，+1 下移）
+              func moveWish(_ id: UUID, by step: Int) {
+                  var list = sortedWishes
+                  guard let i = list.firstIndex(where: { $0.id == id }) else { return }
+                  let j = i + step
+                  guard j >= 0, j < list.count else { return }
+                  list.swapAt(i, j)
+                  for (k, w) in list.enumerated() {
+                      if let idx = wishes.firstIndex(where: { $0.id == w.id }) {
+                          wishes[idx].priority = k + 1
+                      }
+                  }
+                  save()
+              }
               func removeBill(at offsets: IndexSet) { bills.remove(atOffsets: offsets); save() }
               func addWish(_ w: Wish) {
                   var n = w
@@ -1189,6 +1228,8 @@ jobs:
 
               @State private var showAddBill = false
               @State private var showAddWish = false
+              @State private var editingBill: Bill?
+              @State private var editingWish: Wish?
 
               private var today: DayPlan { plan.plan(forToday: manager.earned) }
 
@@ -1210,10 +1251,26 @@ jobs:
                   .navigationBarTitleDisplayMode(.inline)
                   .onAppear { plan.settle() }
                   .sheet(isPresented: $showAddBill) {
-                      AddBillSheet { plan.addBill($0) }
+                      BillEditor(bill: nil,
+                                 onSave: { plan.addBill($0) },
+                                 onDelete: nil)
+                  }
+                  .sheet(item: $editingBill) { b in
+                      BillEditor(bill: b,
+                                 onSave: { plan.updateBill($0) },
+                                 onDelete: { plan.deleteBill(b.id) })
                   }
                   .sheet(isPresented: $showAddWish) {
-                      AddWishSheet { plan.addWish($0) }
+                      WishEditor(wish: nil,
+                                 onSave: { plan.addWish($0) },
+                                 onDelete: nil,
+                                 onMove: { _ in })
+                  }
+                  .sheet(item: $editingWish) { w in
+                      WishEditor(wish: w,
+                                 onSave: { plan.updateWish($0) },
+                                 onDelete: { plan.deleteWish(w.id) },
+                                 onMove: { plan.moveWish(w.id, by: $0) })
                   }
               }
 
@@ -1331,7 +1388,10 @@ jobs:
                   let d = plan.daysUntil(b.day)
                   let soon = d <= 3
                   let tint = soon ? Color.orange : Color(white: 0.55)
-                  return VStack(alignment: .leading, spacing: 5) {
+                  return Button {
+                      editingBill = b
+                  } label: {
+                      VStack(alignment: .leading, spacing: 5) {
                       HStack(spacing: 6) {
                           Text(b.name)
                               .font(.system(size: 13.5, weight: .bold))
@@ -1350,17 +1410,18 @@ jobs:
                       }
                       HStack(spacing: 8) {
                           BarLine(ratio: plan.billShare(b), color: Color(white: 0.35))
-                          Text("每月 " + String(b.day) + " 号")
+                          Text("每月 " + String(b.day) + " 号 · 可点改")
                               .font(.system(size: 9.5))
                               .foregroundStyle(Color(white: 0.58))
                       }
+                      }
+                      .padding(.vertical, 3)
+                      .contentShape(Rectangle())
                   }
-                  .padding(.vertical, 3)
+                  .buttonStyle(.plain)
                   .contextMenu {
                       Button(role: .destructive) {
-                          if let i = plan.bills.firstIndex(where: { $0.id == b.id }) {
-                              plan.removeBill(at: IndexSet(integer: i))
-                          }
+                          plan.deleteBill(b.id)
                       } label: {
                           Label("删除这笔", systemImage: "trash")
                       }
@@ -1399,7 +1460,10 @@ jobs:
 
               private func wishRow(_ line: WishLine) -> some View {
                   let done = line.progress >= 1
-                  return VStack(alignment: .leading, spacing: 5) {
+                  return Button {
+                      editingWish = line.wish
+                  } label: {
+                      VStack(alignment: .leading, spacing: 5) {
                       HStack(spacing: 6) {
                           Text(line.wish.name)
                               .font(.system(size: 13.5, weight: .bold))
@@ -1417,13 +1481,24 @@ jobs:
                              + (line.daysLeft.map { " · 照这个速度约 " + String($0) + " 天" } ?? ""))
                           .font(.system(size: 10))
                           .foregroundStyle(done ? Color.green : Color(white: 0.58))
+                      }
+                      .padding(.vertical, 3)
+                      .contentShape(Rectangle())
                   }
-                  .padding(.vertical, 3)
+                  .buttonStyle(.plain)
                   .contextMenu {
+                      Button {
+                          plan.moveWish(line.wish.id, by: -1)
+                      } label: {
+                          Label("往前排", systemImage: "arrow.up")
+                      }
+                      Button {
+                          plan.moveWish(line.wish.id, by: 1)
+                      } label: {
+                          Label("往后排", systemImage: "arrow.down")
+                      }
                       Button(role: .destructive) {
-                          if let i = plan.wishes.firstIndex(where: { $0.id == line.wish.id }) {
-                              plan.removeWish(at: IndexSet(integer: i))
-                          }
+                          plan.deleteWish(line.wish.id)
                       } label: {
                           Label("删掉这个心愿", systemImage: "trash")
                       }
@@ -1475,101 +1550,214 @@ jobs:
               }
           }
 
-          // MARK: - 添加账单
+          // MARK: - 账单编辑（新增/修改共用）
 
-          struct AddBillSheet: View {
+          struct BillEditor: View {
               @Environment(\.dismiss) private var dismiss
-              var onAdd: (Bill) -> Void
 
-              @State private var name = ""
-              @State private var amountText = ""
-              @State private var dayText = "1"
+              var onSave: (Bill) -> Void
+              var onDelete: (() -> Void)?
+
+              @State private var name: String
+              @State private var amount: Double
+              @State private var day: Int
+              private let editing: Bool
+              private let original: Bill?
+
+              private let quickNames = ["房租", "水电", "话费", "还款", "烟钱", "饭钱"]
+              private let quickAmounts: [Double] = [50, 100, 200, 300, 500, 1000]
+
+              init(bill: Bill?, onSave: @escaping (Bill) -> Void, onDelete: (() -> Void)?) {
+                  self.onSave = onSave
+                  self.onDelete = onDelete
+                  self.editing = bill != nil
+                  self.original = bill
+                  _name = State(initialValue: bill?.name ?? "")
+                  _amount = State(initialValue: bill?.amount ?? 0)
+                  _day = State(initialValue: bill?.day ?? 1)
+              }
 
               var body: some View {
                   NavigationStack {
                       Form {
                           Section("这一笔是什么") {
-                              TextField("房租 / 水电网 / 话费 / 还款…", text: $name)
-                          }
-                          Section("多少钱、每月几号") {
-                              HStack {
-                                  Text("金额")
-                                  Spacer()
-                                  TextField("0", text: $amountText)
-                                      .keyboardType(.decimalPad)
-                                      .multilineTextAlignment(.trailing)
+                              TextField("例如：房租", text: $name)
+                              ScrollView(.horizontal, showsIndicators: false) {
+                                  HStack(spacing: 8) {
+                                      ForEach(quickNames, id: \.self) { n in
+                                          Button(n) { name = n }
+                                              .font(.system(size: 12, weight: .semibold))
+                                              .padding(.horizontal, 10)
+                                              .padding(.vertical, 6)
+                                              .background(Color(white: 0.94), in: Capsule())
+                                      }
+                                  }
                               }
+                              .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16))
+                          }
+
+                          Section("每月多少钱") {
                               HStack {
-                                  Text("每月几号")
+                                  Text("¥" + String(format: "%.0f", amount))
+                                      .font(.system(size: 22, weight: .heavy))
+                                      .monospacedDigit()
                                   Spacer()
-                                  TextField("1", text: $dayText)
-                                      .keyboardType(.numberPad)
-                                      .multilineTextAlignment(.trailing)
+                                  Stepper("", value: $amount, in: 0...99999, step: 10)
+                                      .labelsHidden()
+                              }
+                              ScrollView(.horizontal, showsIndicators: false) {
+                                  HStack(spacing: 8) {
+                                      ForEach(quickAmounts, id: \.self) { v in
+                                          Button(String(format: "%.0f", v)) { amount = v }
+                                              .font(.system(size: 12, weight: .semibold))
+                                              .padding(.horizontal, 10)
+                                              .padding(.vertical, 6)
+                                              .background(Color(white: 0.94), in: Capsule())
+                                      }
+                                  }
+                              }
+                              .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16))
+                          }
+
+                          Section("每月几号") {
+                              Picker("几号交", selection: $day) {
+                                  ForEach(1...31, id: \.self) { d in
+                                      Text(String(d) + " 号").tag(d)
+                                  }
+                              }
+                              .pickerStyle(.navigationLink)
+                          }
+
+                          if editing {
+                              Section {
+                                  Button(role: .destructive) {
+                                      onDelete?()
+                                      dismiss()
+                                  } label: {
+                                      Text("删掉这笔开销")
+                                  }
                               }
                           }
                       }
-                      .navigationTitle("加一笔开销")
+                      .navigationTitle(editing ? "改这笔开销" : "加一笔开销")
                       .navigationBarTitleDisplayMode(.inline)
                       .toolbar {
                           ToolbarItem(placement: .cancellationAction) {
                               Button("取消") { dismiss() }
                           }
                           ToolbarItem(placement: .confirmationAction) {
-                              Button("存") {
-                                  let amount = Double(amountText) ?? 0
-                                  let day = min(max(Int(dayText) ?? 1, 1), 31)
-                                  if !name.isEmpty, amount > 0 {
-                                      onAdd(Bill(name: name, amount: amount, day: day))
-                                  }
+                              Button("保存") {
+                                  onSave(Bill(id: original?.id ?? UUID(), name: name,
+                                              amount: amount, day: day))
                                   dismiss()
                               }
-                              .disabled(name.isEmpty || (Double(amountText) ?? 0) <= 0)
+                              .fontWeight(.bold)
+                              .disabled(name.isEmpty || amount <= 0)
                           }
                       }
                   }
               }
           }
 
-          // MARK: - 添加心愿
+          // MARK: - 心愿编辑
 
-          struct AddWishSheet: View {
+          struct WishEditor: View {
               @Environment(\.dismiss) private var dismiss
-              var onAdd: (Wish) -> Void
 
-              @State private var name = ""
-              @State private var priceText = ""
+              var onSave: (Wish) -> Void
+              var onDelete: (() -> Void)?
+              var onMove: (Int) -> Void
+
+              @State private var name: String
+              @State private var price: Double
+              private let editing: Bool
+              private let original: Wish?
+
+              private let quickNames = ["手机", "电动车", "鞋", "电脑", "还债", "房租押金"]
+              private let quickPrices: [Double] = [200, 500, 1000, 2000, 3000, 5000]
+
+              init(wish: Wish?, onSave: @escaping (Wish) -> Void,
+                   onDelete: (() -> Void)?, onMove: @escaping (Int) -> Void) {
+                  self.onSave = onSave
+                  self.onDelete = onDelete
+                  self.onMove = onMove
+                  self.editing = wish != nil
+                  self.original = wish
+                  _name = State(initialValue: wish?.name ?? "")
+                  _price = State(initialValue: wish?.price ?? 0)
+              }
 
               var body: some View {
                   NavigationStack {
                       Form {
                           Section("想买什么") {
-                              TextField("手机 / 电动车 / 鞋 / 电饭锅…", text: $name)
+                              TextField("例如：电动车", text: $name)
+                              ScrollView(.horizontal, showsIndicators: false) {
+                                  HStack(spacing: 8) {
+                                      ForEach(quickNames, id: \.self) { n in
+                                          Button(n) { name = n }
+                                              .font(.system(size: 12, weight: .semibold))
+                                              .padding(.horizontal, 10)
+                                              .padding(.vertical, 6)
+                                              .background(Color(white: 0.94), in: Capsule())
+                                      }
+                                  }
+                              }
+                              .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16))
                           }
+
                           Section("多少钱") {
                               HStack {
-                                  Text("价格")
+                                  Text("¥" + String(format: "%.0f", price))
+                                      .font(.system(size: 22, weight: .heavy))
+                                      .monospacedDigit()
                                   Spacer()
-                                  TextField("0", text: $priceText)
-                                      .keyboardType(.decimalPad)
-                                      .multilineTextAlignment(.trailing)
+                                  Stepper("", value: $price, in: 0...99999, step: 100)
+                                      .labelsHidden()
+                              }
+                              ScrollView(.horizontal, showsIndicators: false) {
+                                  HStack(spacing: 8) {
+                                      ForEach(quickPrices, id: \.self) { v in
+                                          Button(String(format: "%.0f", v)) { price = v }
+                                              .font(.system(size: 12, weight: .semibold))
+                                              .padding(.horizontal, 10)
+                                              .padding(.vertical, 6)
+                                              .background(Color(white: 0.94), in: Capsule())
+                                      }
+                                  }
+                              }
+                              .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16))
+                          }
+
+                          if editing {
+                              Section("顺位") {
+                                  Button("往前排一位") { onMove(-1); dismiss() }
+                                  Button("往后排一位") { onMove(1); dismiss() }
+                              }
+                              Section {
+                                  Button(role: .destructive) {
+                                      onDelete?()
+                                      dismiss()
+                                  } label: {
+                                      Text("删掉这个心愿")
+                                  }
                               }
                           }
                       }
-                      .navigationTitle("加一个心愿")
+                      .navigationTitle(editing ? "改这个心愿" : "加一个心愿")
                       .navigationBarTitleDisplayMode(.inline)
                       .toolbar {
                           ToolbarItem(placement: .cancellationAction) {
                               Button("取消") { dismiss() }
                           }
                           ToolbarItem(placement: .confirmationAction) {
-                              Button("存") {
-                                  let price = Double(priceText) ?? 0
-                                  if !name.isEmpty, price > 0 {
-                                      onAdd(Wish(name: name, price: price))
-                                  }
+                              Button("保存") {
+                                  onSave(Wish(id: original?.id ?? UUID(), name: name,
+                                              price: price, priority: original?.priority ?? 1))
                                   dismiss()
                               }
-                              .disabled(name.isEmpty || (Double(priceText) ?? 0) <= 0)
+                              .fontWeight(.bold)
+                              .disabled(name.isEmpty || price <= 0)
                           }
                       }
                   }
@@ -5707,6 +5895,45 @@ jobs:
               // MARK: - 增删
 
               func addBill(_ b: Bill) { bills.append(b); save() }
+
+              func updateBill(_ b: Bill) {
+                  if let i = bills.firstIndex(where: { $0.id == b.id }) {
+                      bills[i] = b
+                      save()
+                  }
+              }
+
+              func deleteBill(_ id: UUID) {
+                  bills.removeAll { $0.id == id }
+                  save()
+              }
+
+              func updateWish(_ w: Wish) {
+                  if let i = wishes.firstIndex(where: { $0.id == w.id }) {
+                      wishes[i] = w
+                      save()
+                  }
+              }
+
+              func deleteWish(_ id: UUID) {
+                  wishes.removeAll { $0.id == id }
+                  save()
+              }
+
+              /// 调整心愿顺位（-1 上移，+1 下移）
+              func moveWish(_ id: UUID, by step: Int) {
+                  var list = sortedWishes
+                  guard let i = list.firstIndex(where: { $0.id == id }) else { return }
+                  let j = i + step
+                  guard j >= 0, j < list.count else { return }
+                  list.swapAt(i, j)
+                  for (k, w) in list.enumerated() {
+                      if let idx = wishes.firstIndex(where: { $0.id == w.id }) {
+                          wishes[idx].priority = k + 1
+                      }
+                  }
+                  save()
+              }
               func removeBill(at offsets: IndexSet) { bills.remove(atOffsets: offsets); save() }
               func addWish(_ w: Wish) {
                   var n = w
@@ -5773,6 +6000,8 @@ jobs:
 
               @State private var showAddBill = false
               @State private var showAddWish = false
+              @State private var editingBill: Bill?
+              @State private var editingWish: Wish?
 
               private var today: DayPlan { plan.plan(forToday: manager.earned) }
 
@@ -5794,10 +6023,26 @@ jobs:
                   .navigationBarTitleDisplayMode(.inline)
                   .onAppear { plan.settle() }
                   .sheet(isPresented: $showAddBill) {
-                      AddBillSheet { plan.addBill($0) }
+                      BillEditor(bill: nil,
+                                 onSave: { plan.addBill($0) },
+                                 onDelete: nil)
+                  }
+                  .sheet(item: $editingBill) { b in
+                      BillEditor(bill: b,
+                                 onSave: { plan.updateBill($0) },
+                                 onDelete: { plan.deleteBill(b.id) })
                   }
                   .sheet(isPresented: $showAddWish) {
-                      AddWishSheet { plan.addWish($0) }
+                      WishEditor(wish: nil,
+                                 onSave: { plan.addWish($0) },
+                                 onDelete: nil,
+                                 onMove: { _ in })
+                  }
+                  .sheet(item: $editingWish) { w in
+                      WishEditor(wish: w,
+                                 onSave: { plan.updateWish($0) },
+                                 onDelete: { plan.deleteWish(w.id) },
+                                 onMove: { plan.moveWish(w.id, by: $0) })
                   }
               }
 
@@ -5915,7 +6160,10 @@ jobs:
                   let d = plan.daysUntil(b.day)
                   let soon = d <= 3
                   let tint = soon ? Color.orange : Color(white: 0.55)
-                  return VStack(alignment: .leading, spacing: 5) {
+                  return Button {
+                      editingBill = b
+                  } label: {
+                      VStack(alignment: .leading, spacing: 5) {
                       HStack(spacing: 6) {
                           Text(b.name)
                               .font(.system(size: 13.5, weight: .bold))
@@ -5934,17 +6182,18 @@ jobs:
                       }
                       HStack(spacing: 8) {
                           BarLine(ratio: plan.billShare(b), color: Color(white: 0.35))
-                          Text("每月 " + String(b.day) + " 号")
+                          Text("每月 " + String(b.day) + " 号 · 可点改")
                               .font(.system(size: 9.5))
                               .foregroundStyle(Color(white: 0.58))
                       }
+                      }
+                      .padding(.vertical, 3)
+                      .contentShape(Rectangle())
                   }
-                  .padding(.vertical, 3)
+                  .buttonStyle(.plain)
                   .contextMenu {
                       Button(role: .destructive) {
-                          if let i = plan.bills.firstIndex(where: { $0.id == b.id }) {
-                              plan.removeBill(at: IndexSet(integer: i))
-                          }
+                          plan.deleteBill(b.id)
                       } label: {
                           Label("删除这笔", systemImage: "trash")
                       }
@@ -5983,7 +6232,10 @@ jobs:
 
               private func wishRow(_ line: WishLine) -> some View {
                   let done = line.progress >= 1
-                  return VStack(alignment: .leading, spacing: 5) {
+                  return Button {
+                      editingWish = line.wish
+                  } label: {
+                      VStack(alignment: .leading, spacing: 5) {
                       HStack(spacing: 6) {
                           Text(line.wish.name)
                               .font(.system(size: 13.5, weight: .bold))
@@ -6001,13 +6253,24 @@ jobs:
                              + (line.daysLeft.map { " · 照这个速度约 " + String($0) + " 天" } ?? ""))
                           .font(.system(size: 10))
                           .foregroundStyle(done ? Color.green : Color(white: 0.58))
+                      }
+                      .padding(.vertical, 3)
+                      .contentShape(Rectangle())
                   }
-                  .padding(.vertical, 3)
+                  .buttonStyle(.plain)
                   .contextMenu {
+                      Button {
+                          plan.moveWish(line.wish.id, by: -1)
+                      } label: {
+                          Label("往前排", systemImage: "arrow.up")
+                      }
+                      Button {
+                          plan.moveWish(line.wish.id, by: 1)
+                      } label: {
+                          Label("往后排", systemImage: "arrow.down")
+                      }
                       Button(role: .destructive) {
-                          if let i = plan.wishes.firstIndex(where: { $0.id == line.wish.id }) {
-                              plan.removeWish(at: IndexSet(integer: i))
-                          }
+                          plan.deleteWish(line.wish.id)
                       } label: {
                           Label("删掉这个心愿", systemImage: "trash")
                       }
@@ -6059,101 +6322,214 @@ jobs:
               }
           }
 
-          // MARK: - 添加账单
+          // MARK: - 账单编辑（新增/修改共用）
 
-          struct AddBillSheet: View {
+          struct BillEditor: View {
               @Environment(\.dismiss) private var dismiss
-              var onAdd: (Bill) -> Void
 
-              @State private var name = ""
-              @State private var amountText = ""
-              @State private var dayText = "1"
+              var onSave: (Bill) -> Void
+              var onDelete: (() -> Void)?
+
+              @State private var name: String
+              @State private var amount: Double
+              @State private var day: Int
+              private let editing: Bool
+              private let original: Bill?
+
+              private let quickNames = ["房租", "水电", "话费", "还款", "烟钱", "饭钱"]
+              private let quickAmounts: [Double] = [50, 100, 200, 300, 500, 1000]
+
+              init(bill: Bill?, onSave: @escaping (Bill) -> Void, onDelete: (() -> Void)?) {
+                  self.onSave = onSave
+                  self.onDelete = onDelete
+                  self.editing = bill != nil
+                  self.original = bill
+                  _name = State(initialValue: bill?.name ?? "")
+                  _amount = State(initialValue: bill?.amount ?? 0)
+                  _day = State(initialValue: bill?.day ?? 1)
+              }
 
               var body: some View {
                   NavigationStack {
                       Form {
                           Section("这一笔是什么") {
-                              TextField("房租 / 水电网 / 话费 / 还款…", text: $name)
-                          }
-                          Section("多少钱、每月几号") {
-                              HStack {
-                                  Text("金额")
-                                  Spacer()
-                                  TextField("0", text: $amountText)
-                                      .keyboardType(.decimalPad)
-                                      .multilineTextAlignment(.trailing)
+                              TextField("例如：房租", text: $name)
+                              ScrollView(.horizontal, showsIndicators: false) {
+                                  HStack(spacing: 8) {
+                                      ForEach(quickNames, id: \.self) { n in
+                                          Button(n) { name = n }
+                                              .font(.system(size: 12, weight: .semibold))
+                                              .padding(.horizontal, 10)
+                                              .padding(.vertical, 6)
+                                              .background(Color(white: 0.94), in: Capsule())
+                                      }
+                                  }
                               }
+                              .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16))
+                          }
+
+                          Section("每月多少钱") {
                               HStack {
-                                  Text("每月几号")
+                                  Text("¥" + String(format: "%.0f", amount))
+                                      .font(.system(size: 22, weight: .heavy))
+                                      .monospacedDigit()
                                   Spacer()
-                                  TextField("1", text: $dayText)
-                                      .keyboardType(.numberPad)
-                                      .multilineTextAlignment(.trailing)
+                                  Stepper("", value: $amount, in: 0...99999, step: 10)
+                                      .labelsHidden()
+                              }
+                              ScrollView(.horizontal, showsIndicators: false) {
+                                  HStack(spacing: 8) {
+                                      ForEach(quickAmounts, id: \.self) { v in
+                                          Button(String(format: "%.0f", v)) { amount = v }
+                                              .font(.system(size: 12, weight: .semibold))
+                                              .padding(.horizontal, 10)
+                                              .padding(.vertical, 6)
+                                              .background(Color(white: 0.94), in: Capsule())
+                                      }
+                                  }
+                              }
+                              .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16))
+                          }
+
+                          Section("每月几号") {
+                              Picker("几号交", selection: $day) {
+                                  ForEach(1...31, id: \.self) { d in
+                                      Text(String(d) + " 号").tag(d)
+                                  }
+                              }
+                              .pickerStyle(.navigationLink)
+                          }
+
+                          if editing {
+                              Section {
+                                  Button(role: .destructive) {
+                                      onDelete?()
+                                      dismiss()
+                                  } label: {
+                                      Text("删掉这笔开销")
+                                  }
                               }
                           }
                       }
-                      .navigationTitle("加一笔开销")
+                      .navigationTitle(editing ? "改这笔开销" : "加一笔开销")
                       .navigationBarTitleDisplayMode(.inline)
                       .toolbar {
                           ToolbarItem(placement: .cancellationAction) {
                               Button("取消") { dismiss() }
                           }
                           ToolbarItem(placement: .confirmationAction) {
-                              Button("存") {
-                                  let amount = Double(amountText) ?? 0
-                                  let day = min(max(Int(dayText) ?? 1, 1), 31)
-                                  if !name.isEmpty, amount > 0 {
-                                      onAdd(Bill(name: name, amount: amount, day: day))
-                                  }
+                              Button("保存") {
+                                  onSave(Bill(id: original?.id ?? UUID(), name: name,
+                                              amount: amount, day: day))
                                   dismiss()
                               }
-                              .disabled(name.isEmpty || (Double(amountText) ?? 0) <= 0)
+                              .fontWeight(.bold)
+                              .disabled(name.isEmpty || amount <= 0)
                           }
                       }
                   }
               }
           }
 
-          // MARK: - 添加心愿
+          // MARK: - 心愿编辑
 
-          struct AddWishSheet: View {
+          struct WishEditor: View {
               @Environment(\.dismiss) private var dismiss
-              var onAdd: (Wish) -> Void
 
-              @State private var name = ""
-              @State private var priceText = ""
+              var onSave: (Wish) -> Void
+              var onDelete: (() -> Void)?
+              var onMove: (Int) -> Void
+
+              @State private var name: String
+              @State private var price: Double
+              private let editing: Bool
+              private let original: Wish?
+
+              private let quickNames = ["手机", "电动车", "鞋", "电脑", "还债", "房租押金"]
+              private let quickPrices: [Double] = [200, 500, 1000, 2000, 3000, 5000]
+
+              init(wish: Wish?, onSave: @escaping (Wish) -> Void,
+                   onDelete: (() -> Void)?, onMove: @escaping (Int) -> Void) {
+                  self.onSave = onSave
+                  self.onDelete = onDelete
+                  self.onMove = onMove
+                  self.editing = wish != nil
+                  self.original = wish
+                  _name = State(initialValue: wish?.name ?? "")
+                  _price = State(initialValue: wish?.price ?? 0)
+              }
 
               var body: some View {
                   NavigationStack {
                       Form {
                           Section("想买什么") {
-                              TextField("手机 / 电动车 / 鞋 / 电饭锅…", text: $name)
+                              TextField("例如：电动车", text: $name)
+                              ScrollView(.horizontal, showsIndicators: false) {
+                                  HStack(spacing: 8) {
+                                      ForEach(quickNames, id: \.self) { n in
+                                          Button(n) { name = n }
+                                              .font(.system(size: 12, weight: .semibold))
+                                              .padding(.horizontal, 10)
+                                              .padding(.vertical, 6)
+                                              .background(Color(white: 0.94), in: Capsule())
+                                      }
+                                  }
+                              }
+                              .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16))
                           }
+
                           Section("多少钱") {
                               HStack {
-                                  Text("价格")
+                                  Text("¥" + String(format: "%.0f", price))
+                                      .font(.system(size: 22, weight: .heavy))
+                                      .monospacedDigit()
                                   Spacer()
-                                  TextField("0", text: $priceText)
-                                      .keyboardType(.decimalPad)
-                                      .multilineTextAlignment(.trailing)
+                                  Stepper("", value: $price, in: 0...99999, step: 100)
+                                      .labelsHidden()
+                              }
+                              ScrollView(.horizontal, showsIndicators: false) {
+                                  HStack(spacing: 8) {
+                                      ForEach(quickPrices, id: \.self) { v in
+                                          Button(String(format: "%.0f", v)) { price = v }
+                                              .font(.system(size: 12, weight: .semibold))
+                                              .padding(.horizontal, 10)
+                                              .padding(.vertical, 6)
+                                              .background(Color(white: 0.94), in: Capsule())
+                                      }
+                                  }
+                              }
+                              .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 10, trailing: 16))
+                          }
+
+                          if editing {
+                              Section("顺位") {
+                                  Button("往前排一位") { onMove(-1); dismiss() }
+                                  Button("往后排一位") { onMove(1); dismiss() }
+                              }
+                              Section {
+                                  Button(role: .destructive) {
+                                      onDelete?()
+                                      dismiss()
+                                  } label: {
+                                      Text("删掉这个心愿")
+                                  }
                               }
                           }
                       }
-                      .navigationTitle("加一个心愿")
+                      .navigationTitle(editing ? "改这个心愿" : "加一个心愿")
                       .navigationBarTitleDisplayMode(.inline)
                       .toolbar {
                           ToolbarItem(placement: .cancellationAction) {
                               Button("取消") { dismiss() }
                           }
                           ToolbarItem(placement: .confirmationAction) {
-                              Button("存") {
-                                  let price = Double(priceText) ?? 0
-                                  if !name.isEmpty, price > 0 {
-                                      onAdd(Wish(name: name, price: price))
-                                  }
+                              Button("保存") {
+                                  onSave(Wish(id: original?.id ?? UUID(), name: name,
+                                              price: price, priority: original?.priority ?? 1))
                                   dismiss()
                               }
-                              .disabled(name.isEmpty || (Double(priceText) ?? 0) <= 0)
+                              .fontWeight(.bold)
+                              .disabled(name.isEmpty || price <= 0)
                           }
                       }
                   }
