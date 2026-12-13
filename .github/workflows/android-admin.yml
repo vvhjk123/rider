@@ -1427,6 +1427,7 @@ jobs:
                   modifier = Modifier.clickable { onClick() }.padding(horizontal = 8.dp, vertical = 4.dp))
           }
 
+          @Composable
           fun TabItem(name: String, active: Boolean, onClick: () -> Unit) {
               Text(name, color = if (active) Orange else SubText, fontSize = 13.sp,
                   fontWeight = FontWeight.SemiBold,
