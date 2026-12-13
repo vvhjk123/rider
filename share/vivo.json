@@ -1,0 +1,12 @@
+{
+  "name": "vivo",
+  "role": "android",
+  "lat": 0,
+  "lon": 0,
+  "acc": 0,
+  "place": "",
+  "updatedAt": 1797133977068,
+  "using": true,
+  "currentApp": "",
+  "events": []
+}
