@@ -62,6 +62,9 @@ jobs:
               @Published private(set) var earned: Double = 0
               /// 手动补记的金额（实收，按单累计）
               @Published private(set) var banked: Double = UserDefaults.standard.double(forKey: "todayBanked")
+              /// 收工后填的今日总额；一旦填了就锁定，不再按时间往上飘
+              @Published private(set) var settledTotal: Double? = UserDefaults.standard.object(forKey: "todaySettled") == nil
+                  ? nil : UserDefaults.standard.double(forKey: "todaySettled")
               private var amounts: [Double] {
                   get { (UserDefaults.standard.array(forKey: "todayAmounts") as? [Double]) ?? [] }
                   set { UserDefaults.standard.set(newValue, forKey: "todayAmounts") }
@@ -135,9 +138,33 @@ jobs:
                   Double(sessionOrders) * basePrice
               }
 
-              /// 预计收入：按效率 × 时段倍率推算，一直在涨
+              /// 预计收入：填过今日总额就锁死，否则按效率 × 时段倍率推算，一直在涨
               private func recalc() -> Double {
-                  timeAccrued() + banked
+                  if let t = settledTotal { return t }
+                  return timeAccrued() + banked
+              }
+
+              /// 收工结算：直接写下今天一共多少钱（单数按单价反算）
+              func settle(_ total: Double) {
+                  guard total >= 0 else { return }
+                  let value = (total * 100).rounded() / 100
+                  settledTotal = value
+                  UserDefaults.standard.set(value, forKey: "todaySettled")
+                  let unit = max(0.01, basePrice)
+                  let n = Int((value / unit).rounded())
+                  orders = n
+                  UserDefaults.standard.set(n, forKey: "todayOrders")
+                  earned = value
+                  lastEvent = "今天一共 ¥" + String(format: "%.2f", value) + " · " + String(n) + " 单"
+                  Task { await push() }
+              }
+
+              /// 清掉结算锁定，回到随时长上涨
+              func unlockSettle() {
+                  settledTotal = nil
+                  UserDefaults.standard.removeObject(forKey: "todaySettled")
+                  earned = recalc()
+                  Task { await push() }
               }
 
               /// 改当前单价（影响 +1/+N 单的记账金额）
@@ -150,6 +177,10 @@ jobs:
               /// 一次记多单，按当前单价累加
               func recordOrders(_ n: Int) {
                   guard isWorking(), n > 0 else { return }
+                  if settledTotal != nil {
+                      settledTotal = nil
+                      UserDefaults.standard.removeObject(forKey: "todaySettled")
+                  }
                   let add = basePrice * Double(n)
                   banked += add
                   var list = amounts
@@ -167,6 +198,10 @@ jobs:
               /// 按实收金额补一笔（单价不固定时用这个）
               func addAmount(_ v: Double) {
                   guard isWorking(), v > 0 else { return }
+                  if settledTotal != nil {
+                      settledTotal = nil
+                      UserDefaults.standard.removeObject(forKey: "todaySettled")
+                  }
                   banked += v
                   var list = amounts
                   list.append(v)
@@ -193,10 +228,38 @@ jobs:
 
               private func isWorking() -> Bool { isRunning }
 
+              // MARK: - 跨天
+
+              private func dayKey(_ d: Date = Date()) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyyMMdd"
+                  return f.string(from: d)
+              }
+
+              /// 换天了就把昨天的数清掉（昨天的班次已经归档过）
+              func rolloverIfNeeded() {
+                  let key = dayKey()
+                  let saved = UserDefaults.standard.string(forKey: "todayKey")
+                  guard saved != key else { return }
+                  UserDefaults.standard.set(key, forKey: "todayKey")
+                  orders = 0
+                  sessionOrders = 0
+                  banked = 0
+                  amounts = []
+                  settledTotal = nil
+                  earned = 0
+                  let ud = UserDefaults.standard
+                  ud.set(0, forKey: "todayOrders")
+                  ud.set(0.0, forKey: "todayBanked")
+                  ud.removeObject(forKey: "todaySettled")
+                  lastEvent = "新的一天"
+              }
+
               // MARK: - 生命周期
 
               func start(basePrice: Double, ordersPerHour: Double, targetIncome: Double, orders: Int) async {
                   lastError = nil
+                  rolloverIfNeeded()
 
                   guard #available(iOS 16.2, *) else {
                       lastError = "系统版本低于 iOS 16.1，灵动岛用不了"
@@ -258,6 +321,10 @@ jobs:
               /// 撤销一单（点错了）
               func undoOrder() {
                   guard isRunning, sessionOrders > 0 else { return }
+                  if settledTotal != nil {
+                      settledTotal = nil
+                      UserDefaults.standard.removeObject(forKey: "todaySettled")
+                  }
                   var list = amounts
                   let back = list.popLast() ?? basePrice
                   amounts = list
@@ -4391,7 +4458,6 @@ jobs:
               @AppStorage("basePrice") private var basePrice: Double = 2.5
               @AppStorage("ordersPerHour") private var ordersPerHour: Double = 6
               @AppStorage("targetIncome") private var targetIncome: Double = 180
-              @State private var showAmountSheet = false
               @State private var showTotalSheet = false
 
               private var isWorking: Bool { manager.isRunning }
@@ -4419,23 +4485,17 @@ jobs:
                       .background(Color.white)
                       .toolbar(.hidden, for: .navigationBar)
                       .onAppear {
+                          manager.rolloverIfNeeded()
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
                       }
                       .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
                       }
-                      .sheet(isPresented: $showAmountSheet) {
-                          MoneyInputSheet(title: "这一单实收多少",
-                                          quick: [3, 4, 5, 6, 8, 10],
-                                          confirmTitle: "记进去") { v in
-                              manager.addAmount(v)
-                          }
-                      }
                       .sheet(isPresented: $showTotalSheet) {
-                          MoneyInputSheet(title: "改今天的总收入",
-                                          quick: [50, 100, 150, 200, 300],
-                                          confirmTitle: "按平台账单对齐") { v in
-                              manager.overrideToday(v)
+                          MoneyInputSheet(title: "今天平台一共多少钱",
+                                          quick: [80, 120, 150, 180, 220],
+                                          confirmTitle: "存进今天") { v in
+                              manager.settle(v)
                           }
                       }
                   }
@@ -4446,6 +4506,9 @@ jobs:
               }
 
               private var heroSub: String {
+                  if manager.settledTotal != nil {
+                      return "今天已按这个数结算 · " + String(manager.orders) + " 单"
+                  }
                   let booked = String(format: "%.2f", manager.booked)
                   let head = "已入账 ¥" + booked
                   let mid = "　本次 " + String(manager.sessionOrders) + " 单"
@@ -4456,7 +4519,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v9.9 · 本地版")
+                          Text("v11.0 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -4464,7 +4527,7 @@ jobs:
                           Spacer(minLength: 0)
                       }
                       Spacer(minLength: 6)
-                      Text(isWorking ? "预计收入" : "还没上班")
+                      Text(manager.settledTotal != nil ? "今天到手" : (isWorking ? "预计收入" : "还没上班"))
                           .font(.system(size: 13, weight: .semibold))
                           .opacity(0.6)
                       Text(heroMoney)
@@ -4615,46 +4678,48 @@ jobs:
                   DidaCard {
                       VStack(alignment: .leading, spacing: 10) {
                           HStack(spacing: 6) {
-                              CardTitle(text: "记单")
+                              CardTitle(text: "今天的钱")
                               Spacer(minLength: 0)
-                              Text("单价 ¥" + String(format: "%.2f", manager.unitPrice()))
-                                  .font(.system(size: 10.5, weight: .bold))
+                              Text(manager.settledTotal == nil ? "跑单不用点 · 收工填一次" : "已结算 · 不再涨")
+                                  .font(.system(size: 10))
+                                  .foregroundStyle(Color(white: 0.55))
+                          }
+
+                          HStack(alignment: .firstTextBaseline, spacing: 7) {
+                              Text("¥")
+                                  .font(.system(size: 17, weight: .heavy))
+                                  .foregroundStyle(Color(white: 0.45))
+                              Text(String(format: "%.0f", manager.earned))
+                                  .font(.system(size: 34, weight: .black))
+                                  .monospacedDigit()
+                                  .foregroundStyle(didaInk)
+                                  .lineLimit(1)
+                                  .minimumScaleFactor(0.6)
+                              Spacer(minLength: 0)
+                              Text(String(manager.orders) + " 单")
+                                  .font(.system(size: 12, weight: .bold))
                                   .foregroundStyle(Color(white: 0.45))
                           }
 
                           Button {
-                              manager.recordOrder()
+                              showTotalSheet = true
                           } label: {
-                              HStack {
-                                  Image(systemName: "plus.circle.fill")
-                                  Text("接到一单").font(.system(size: 15, weight: .bold))
-                                  Spacer()
-                                  Text("+¥" + String(format: "%.2f", manager.unitPrice()))
+                              HStack(spacing: 6) {
+                                  Image(systemName: "checkmark.circle.fill")
+                                  Text(manager.settledTotal == nil ? "下班了 · 填今天一共多少" : "改今天一共多少")
                                       .font(.system(size: 15, weight: .bold))
-                                      .monospacedDigit()
+                                  Spacer(minLength: 0)
+                                  Image(systemName: "chevron.right")
+                                      .font(.system(size: 10, weight: .bold))
+                                      .opacity(0.6)
                               }
-                              .foregroundStyle(Color.white)
+                              .foregroundStyle(didaInk)
                               .padding(.vertical, 14)
                               .padding(.horizontal, 16)
                               .frame(maxWidth: .infinity)
-                              .background(
-                                  (isWorking ? Color.orange : Color(white: 0.85)),
-                                  in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                              )
+                              .background(didaYellow, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                           }
                           .buttonStyle(.plain)
-                          .disabled(!isWorking)
-
-                          HStack(spacing: 8) {
-                              bulkButton("+2 单", 2)
-                              bulkButton("+3 单", 3)
-                              bulkButton("+5 单", 5)
-                          }
-
-                          HStack(spacing: 8) {
-                              moneyButton("按金额补一笔", "yensign.circle") { showAmountSheet = true }
-                              moneyButton("改总收入", "square.and.pencil") { showTotalSheet = true }
-                          }
 
                           HStack(spacing: 8) {
                               Text("单价")
@@ -4676,24 +4741,38 @@ jobs:
                                   }
                               }
                               Spacer(minLength: 0)
+                              if isWorking {
+                                  Button {
+                                      manager.recordOrder()
+                                  } label: {
+                                      Text("+1 单")
+                                          .font(.system(size: 10.5, weight: .bold))
+                                          .foregroundStyle(Color(white: 0.4))
+                                          .padding(.horizontal, 10)
+                                          .padding(.vertical, 5)
+                                          .background(Color(white: 0.95), in: Capsule())
+                                  }
+                                  .buttonStyle(.plain)
+                              }
                           }
 
-                          Button {
-                              manager.undoOrder()
-                          } label: {
-                              Text("点错了 · 撤销一单")
-                                  .font(.system(size: 13, weight: .semibold))
-                                  .foregroundStyle(isWorking && manager.orders > 0 ? Color.orange : Color(white: 0.7))
-                                  .frame(maxWidth: .infinity)
-                                  .padding(.vertical, 10)
-                                  .background(Color(white: 0.96), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                          if manager.settledTotal != nil {
+                              Button {
+                                  manager.unlockSettle()
+                              } label: {
+                                  Text("解开锁定 · 继续跑")
+                                      .font(.system(size: 12, weight: .semibold))
+                                      .foregroundStyle(Color(white: 0.45))
+                                      .frame(maxWidth: .infinity)
+                                      .padding(.vertical, 9)
+                                      .background(Color(white: 0.96), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                              }
+                              .buttonStyle(.plain)
                           }
-                          .buttonStyle(.plain)
-                          .disabled(!isWorking || manager.orders == 0)
 
-                          Text(isWorking
-                               ? "单子多来不及点，就先用 +3 / +5 顶着，收工对着平台账单用「改总收入」一次性对齐。"
-                               : "先点下面的上班，灵动岛出现后就能记单了。")
+                          Text(manager.settledTotal == nil
+                               ? "跑单时不用管，点「下班」时把平台显示的总数敲进去就行，单数按单价自动算。"
+                               : "今天按 ¥" + String(format: "%.0f", manager.earned) + " 结算，灵动岛里的数字已经停住。")
                               .font(.system(size: 10.5))
                               .foregroundStyle(Color(white: 0.5))
                       }
@@ -4702,43 +4781,13 @@ jobs:
 
               private var priceOptions: [Double] { [2.5, 3.0, 3.5, 4.0, 5.0] }
 
-              private func bulkButton(_ title: String, _ n: Int) -> some View {
-                  Button {
-                      manager.recordOrders(n)
-                  } label: {
-                      Text(title)
-                          .font(.system(size: 13, weight: .bold))
-                          .foregroundStyle(isWorking ? didaInk : Color(white: 0.7))
-                          .frame(maxWidth: .infinity)
-                          .padding(.vertical, 11)
-                          .background(Color(white: 0.95), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                  }
-                  .buttonStyle(.plain)
-                  .disabled(!isWorking)
-              }
-
-              private func moneyButton(_ title: String, _ icon: String, tap: @escaping () -> Void) -> some View {
-                  Button(action: tap) {
-                      HStack(spacing: 5) {
-                          Image(systemName: icon)
-                              .font(.system(size: 11, weight: .bold))
-                          Text(title)
-                              .font(.system(size: 12, weight: .semibold))
-                      }
-                      .foregroundStyle(isWorking ? didaInk : Color(white: 0.7))
-                      .frame(maxWidth: .infinity)
-                      .padding(.vertical, 9)
-                      .background(Color(white: 0.95), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                  }
-                  .buttonStyle(.plain)
-                  .disabled(!isWorking)
-              }
 
               private var startCard: some View {
                   VStack(spacing: 8) {
                       Button {
                           if isWorking {
                               Task { await manager.stop() }
+                              showTotalSheet = true
                           } else {
                               Task {
                                   await manager.start(basePrice: basePrice,
@@ -4760,7 +4809,7 @@ jobs:
                       }
                       .buttonStyle(.plain)
                       Text(isWorking
-                           ? "时间在走、金额就在涨。单次最长 8 小时，跑满要重新点一次上班。"
+                           ? "下班后会直接问今天一共多少钱，填一次就够。单次最长 8 小时。"
                            : "上班后灵动岛显示当前应收入，接到单点岛上的按钮就能入账。")
                           .font(.system(size: 11))
                           .foregroundStyle(Color(white: 0.5))
@@ -5499,6 +5548,9 @@ jobs:
               @Published private(set) var earned: Double = 0
               /// 手动补记的金额（实收，按单累计）
               @Published private(set) var banked: Double = UserDefaults.standard.double(forKey: "todayBanked")
+              /// 收工后填的今日总额；一旦填了就锁定，不再按时间往上飘
+              @Published private(set) var settledTotal: Double? = UserDefaults.standard.object(forKey: "todaySettled") == nil
+                  ? nil : UserDefaults.standard.double(forKey: "todaySettled")
               private var amounts: [Double] {
                   get { (UserDefaults.standard.array(forKey: "todayAmounts") as? [Double]) ?? [] }
                   set { UserDefaults.standard.set(newValue, forKey: "todayAmounts") }
@@ -5572,9 +5624,33 @@ jobs:
                   Double(sessionOrders) * basePrice
               }
 
-              /// 预计收入：按效率 × 时段倍率推算，一直在涨
+              /// 预计收入：填过今日总额就锁死，否则按效率 × 时段倍率推算，一直在涨
               private func recalc() -> Double {
-                  timeAccrued() + banked
+                  if let t = settledTotal { return t }
+                  return timeAccrued() + banked
+              }
+
+              /// 收工结算：直接写下今天一共多少钱（单数按单价反算）
+              func settle(_ total: Double) {
+                  guard total >= 0 else { return }
+                  let value = (total * 100).rounded() / 100
+                  settledTotal = value
+                  UserDefaults.standard.set(value, forKey: "todaySettled")
+                  let unit = max(0.01, basePrice)
+                  let n = Int((value / unit).rounded())
+                  orders = n
+                  UserDefaults.standard.set(n, forKey: "todayOrders")
+                  earned = value
+                  lastEvent = "今天一共 ¥" + String(format: "%.2f", value) + " · " + String(n) + " 单"
+                  Task { await push() }
+              }
+
+              /// 清掉结算锁定，回到随时长上涨
+              func unlockSettle() {
+                  settledTotal = nil
+                  UserDefaults.standard.removeObject(forKey: "todaySettled")
+                  earned = recalc()
+                  Task { await push() }
               }
 
               /// 改当前单价（影响 +1/+N 单的记账金额）
@@ -5587,6 +5663,10 @@ jobs:
               /// 一次记多单，按当前单价累加
               func recordOrders(_ n: Int) {
                   guard isWorking(), n > 0 else { return }
+                  if settledTotal != nil {
+                      settledTotal = nil
+                      UserDefaults.standard.removeObject(forKey: "todaySettled")
+                  }
                   let add = basePrice * Double(n)
                   banked += add
                   var list = amounts
@@ -5604,6 +5684,10 @@ jobs:
               /// 按实收金额补一笔（单价不固定时用这个）
               func addAmount(_ v: Double) {
                   guard isWorking(), v > 0 else { return }
+                  if settledTotal != nil {
+                      settledTotal = nil
+                      UserDefaults.standard.removeObject(forKey: "todaySettled")
+                  }
                   banked += v
                   var list = amounts
                   list.append(v)
@@ -5630,10 +5714,38 @@ jobs:
 
               private func isWorking() -> Bool { isRunning }
 
+              // MARK: - 跨天
+
+              private func dayKey(_ d: Date = Date()) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyyMMdd"
+                  return f.string(from: d)
+              }
+
+              /// 换天了就把昨天的数清掉（昨天的班次已经归档过）
+              func rolloverIfNeeded() {
+                  let key = dayKey()
+                  let saved = UserDefaults.standard.string(forKey: "todayKey")
+                  guard saved != key else { return }
+                  UserDefaults.standard.set(key, forKey: "todayKey")
+                  orders = 0
+                  sessionOrders = 0
+                  banked = 0
+                  amounts = []
+                  settledTotal = nil
+                  earned = 0
+                  let ud = UserDefaults.standard
+                  ud.set(0, forKey: "todayOrders")
+                  ud.set(0.0, forKey: "todayBanked")
+                  ud.removeObject(forKey: "todaySettled")
+                  lastEvent = "新的一天"
+              }
+
               // MARK: - 生命周期
 
               func start(basePrice: Double, ordersPerHour: Double, targetIncome: Double, orders: Int) async {
                   lastError = nil
+                  rolloverIfNeeded()
 
                   guard #available(iOS 16.2, *) else {
                       lastError = "系统版本低于 iOS 16.1，灵动岛用不了"
@@ -5695,6 +5807,10 @@ jobs:
               /// 撤销一单（点错了）
               func undoOrder() {
                   guard isRunning, sessionOrders > 0 else { return }
+                  if settledTotal != nil {
+                      settledTotal = nil
+                      UserDefaults.standard.removeObject(forKey: "todaySettled")
+                  }
                   var list = amounts
                   let back = list.popLast() ?? basePrice
                   amounts = list
@@ -9828,7 +9944,6 @@ jobs:
               @AppStorage("basePrice") private var basePrice: Double = 2.5
               @AppStorage("ordersPerHour") private var ordersPerHour: Double = 6
               @AppStorage("targetIncome") private var targetIncome: Double = 180
-              @State private var showAmountSheet = false
               @State private var showTotalSheet = false
 
               private var isWorking: Bool { manager.isRunning }
@@ -9856,23 +9971,17 @@ jobs:
                       .background(Color.white)
                       .toolbar(.hidden, for: .navigationBar)
                       .onAppear {
+                          manager.rolloverIfNeeded()
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
                       }
                       .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
                       }
-                      .sheet(isPresented: $showAmountSheet) {
-                          MoneyInputSheet(title: "这一单实收多少",
-                                          quick: [3, 4, 5, 6, 8, 10],
-                                          confirmTitle: "记进去") { v in
-                              manager.addAmount(v)
-                          }
-                      }
                       .sheet(isPresented: $showTotalSheet) {
-                          MoneyInputSheet(title: "改今天的总收入",
-                                          quick: [50, 100, 150, 200, 300],
-                                          confirmTitle: "按平台账单对齐") { v in
-                              manager.overrideToday(v)
+                          MoneyInputSheet(title: "今天平台一共多少钱",
+                                          quick: [80, 120, 150, 180, 220],
+                                          confirmTitle: "存进今天") { v in
+                              manager.settle(v)
                           }
                       }
                   }
@@ -9883,6 +9992,9 @@ jobs:
               }
 
               private var heroSub: String {
+                  if manager.settledTotal != nil {
+                      return "今天已按这个数结算 · " + String(manager.orders) + " 单"
+                  }
                   let booked = String(format: "%.2f", manager.booked)
                   let head = "已入账 ¥" + booked
                   let mid = "　本次 " + String(manager.sessionOrders) + " 单"
@@ -9893,7 +10005,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v9.9 · 本地版")
+                          Text("v11.0 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -9901,7 +10013,7 @@ jobs:
                           Spacer(minLength: 0)
                       }
                       Spacer(minLength: 6)
-                      Text(isWorking ? "预计收入" : "还没上班")
+                      Text(manager.settledTotal != nil ? "今天到手" : (isWorking ? "预计收入" : "还没上班"))
                           .font(.system(size: 13, weight: .semibold))
                           .opacity(0.6)
                       Text(heroMoney)
@@ -10052,46 +10164,48 @@ jobs:
                   DidaCard {
                       VStack(alignment: .leading, spacing: 10) {
                           HStack(spacing: 6) {
-                              CardTitle(text: "记单")
+                              CardTitle(text: "今天的钱")
                               Spacer(minLength: 0)
-                              Text("单价 ¥" + String(format: "%.2f", manager.unitPrice()))
-                                  .font(.system(size: 10.5, weight: .bold))
+                              Text(manager.settledTotal == nil ? "跑单不用点 · 收工填一次" : "已结算 · 不再涨")
+                                  .font(.system(size: 10))
+                                  .foregroundStyle(Color(white: 0.55))
+                          }
+
+                          HStack(alignment: .firstTextBaseline, spacing: 7) {
+                              Text("¥")
+                                  .font(.system(size: 17, weight: .heavy))
+                                  .foregroundStyle(Color(white: 0.45))
+                              Text(String(format: "%.0f", manager.earned))
+                                  .font(.system(size: 34, weight: .black))
+                                  .monospacedDigit()
+                                  .foregroundStyle(didaInk)
+                                  .lineLimit(1)
+                                  .minimumScaleFactor(0.6)
+                              Spacer(minLength: 0)
+                              Text(String(manager.orders) + " 单")
+                                  .font(.system(size: 12, weight: .bold))
                                   .foregroundStyle(Color(white: 0.45))
                           }
 
                           Button {
-                              manager.recordOrder()
+                              showTotalSheet = true
                           } label: {
-                              HStack {
-                                  Image(systemName: "plus.circle.fill")
-                                  Text("接到一单").font(.system(size: 15, weight: .bold))
-                                  Spacer()
-                                  Text("+¥" + String(format: "%.2f", manager.unitPrice()))
+                              HStack(spacing: 6) {
+                                  Image(systemName: "checkmark.circle.fill")
+                                  Text(manager.settledTotal == nil ? "下班了 · 填今天一共多少" : "改今天一共多少")
                                       .font(.system(size: 15, weight: .bold))
-                                      .monospacedDigit()
+                                  Spacer(minLength: 0)
+                                  Image(systemName: "chevron.right")
+                                      .font(.system(size: 10, weight: .bold))
+                                      .opacity(0.6)
                               }
-                              .foregroundStyle(Color.white)
+                              .foregroundStyle(didaInk)
                               .padding(.vertical, 14)
                               .padding(.horizontal, 16)
                               .frame(maxWidth: .infinity)
-                              .background(
-                                  (isWorking ? Color.orange : Color(white: 0.85)),
-                                  in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                              )
+                              .background(didaYellow, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                           }
                           .buttonStyle(.plain)
-                          .disabled(!isWorking)
-
-                          HStack(spacing: 8) {
-                              bulkButton("+2 单", 2)
-                              bulkButton("+3 单", 3)
-                              bulkButton("+5 单", 5)
-                          }
-
-                          HStack(spacing: 8) {
-                              moneyButton("按金额补一笔", "yensign.circle") { showAmountSheet = true }
-                              moneyButton("改总收入", "square.and.pencil") { showTotalSheet = true }
-                          }
 
                           HStack(spacing: 8) {
                               Text("单价")
@@ -10113,24 +10227,38 @@ jobs:
                                   }
                               }
                               Spacer(minLength: 0)
+                              if isWorking {
+                                  Button {
+                                      manager.recordOrder()
+                                  } label: {
+                                      Text("+1 单")
+                                          .font(.system(size: 10.5, weight: .bold))
+                                          .foregroundStyle(Color(white: 0.4))
+                                          .padding(.horizontal, 10)
+                                          .padding(.vertical, 5)
+                                          .background(Color(white: 0.95), in: Capsule())
+                                  }
+                                  .buttonStyle(.plain)
+                              }
                           }
 
-                          Button {
-                              manager.undoOrder()
-                          } label: {
-                              Text("点错了 · 撤销一单")
-                                  .font(.system(size: 13, weight: .semibold))
-                                  .foregroundStyle(isWorking && manager.orders > 0 ? Color.orange : Color(white: 0.7))
-                                  .frame(maxWidth: .infinity)
-                                  .padding(.vertical, 10)
-                                  .background(Color(white: 0.96), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                          if manager.settledTotal != nil {
+                              Button {
+                                  manager.unlockSettle()
+                              } label: {
+                                  Text("解开锁定 · 继续跑")
+                                      .font(.system(size: 12, weight: .semibold))
+                                      .foregroundStyle(Color(white: 0.45))
+                                      .frame(maxWidth: .infinity)
+                                      .padding(.vertical, 9)
+                                      .background(Color(white: 0.96), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                              }
+                              .buttonStyle(.plain)
                           }
-                          .buttonStyle(.plain)
-                          .disabled(!isWorking || manager.orders == 0)
 
-                          Text(isWorking
-                               ? "单子多来不及点，就先用 +3 / +5 顶着，收工对着平台账单用「改总收入」一次性对齐。"
-                               : "先点下面的上班，灵动岛出现后就能记单了。")
+                          Text(manager.settledTotal == nil
+                               ? "跑单时不用管，点「下班」时把平台显示的总数敲进去就行，单数按单价自动算。"
+                               : "今天按 ¥" + String(format: "%.0f", manager.earned) + " 结算，灵动岛里的数字已经停住。")
                               .font(.system(size: 10.5))
                               .foregroundStyle(Color(white: 0.5))
                       }
@@ -10139,43 +10267,13 @@ jobs:
 
               private var priceOptions: [Double] { [2.5, 3.0, 3.5, 4.0, 5.0] }
 
-              private func bulkButton(_ title: String, _ n: Int) -> some View {
-                  Button {
-                      manager.recordOrders(n)
-                  } label: {
-                      Text(title)
-                          .font(.system(size: 13, weight: .bold))
-                          .foregroundStyle(isWorking ? didaInk : Color(white: 0.7))
-                          .frame(maxWidth: .infinity)
-                          .padding(.vertical, 11)
-                          .background(Color(white: 0.95), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                  }
-                  .buttonStyle(.plain)
-                  .disabled(!isWorking)
-              }
-
-              private func moneyButton(_ title: String, _ icon: String, tap: @escaping () -> Void) -> some View {
-                  Button(action: tap) {
-                      HStack(spacing: 5) {
-                          Image(systemName: icon)
-                              .font(.system(size: 11, weight: .bold))
-                          Text(title)
-                              .font(.system(size: 12, weight: .semibold))
-                      }
-                      .foregroundStyle(isWorking ? didaInk : Color(white: 0.7))
-                      .frame(maxWidth: .infinity)
-                      .padding(.vertical, 9)
-                      .background(Color(white: 0.95), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                  }
-                  .buttonStyle(.plain)
-                  .disabled(!isWorking)
-              }
 
               private var startCard: some View {
                   VStack(spacing: 8) {
                       Button {
                           if isWorking {
                               Task { await manager.stop() }
+                              showTotalSheet = true
                           } else {
                               Task {
                                   await manager.start(basePrice: basePrice,
@@ -10197,7 +10295,7 @@ jobs:
                       }
                       .buttonStyle(.plain)
                       Text(isWorking
-                           ? "时间在走、金额就在涨。单次最长 8 小时，跑满要重新点一次上班。"
+                           ? "下班后会直接问今天一共多少钱，填一次就够。单次最长 8 小时。"
                            : "上班后灵动岛显示当前应收入，接到单点岛上的按钮就能入账。")
                           .font(.system(size: 11))
                           .foregroundStyle(Color(white: 0.5))
