@@ -144,14 +144,14 @@ jobs:
                   return timeAccrued() + banked
               }
 
-              /// 收工结算：直接写下今天一共多少钱（单数按单价反算）
-              func settle(_ total: Double) {
+              /// 收工结算：写下今天一共多少钱；单数给了就用给的，没给按单价反算
+              func settle(_ total: Double, orders explicitOrders: Int? = nil) {
                   guard total >= 0 else { return }
                   let value = (total * 100).rounded() / 100
                   settledTotal = value
                   UserDefaults.standard.set(value, forKey: "todaySettled")
                   let unit = max(0.01, basePrice)
-                  let n = Int((value / unit).rounded())
+                  let n = explicitOrders ?? Int((value / unit).rounded())
                   orders = n
                   UserDefaults.standard.set(n, forKey: "todayOrders")
                   earned = value
@@ -4027,7 +4027,12 @@ jobs:
               static func loadHistory() -> [DayRecord] {
                   guard let data = UserDefaults.standard.data(forKey: "shift.history.v1"),
                         let list = try? JSONDecoder().decode([DayRecord].self, from: data) else { return [] }
-                  return list
+                  // 老版本存的是 yyyyMMdd，统一成 yyyy-MM-dd 方便按天匹配
+                  return list.map { r in
+                      var x = r
+                      x.id = dash(r.id)
+                      return x
+                  }
               }
 
               private func saveHistory() {
@@ -4142,7 +4147,7 @@ jobs:
               }
 
               /// 改某天某个班次的时长和单数
-              func update(dayId: String, shiftId: String, minutes newMinutes: Int, orders newOrders: Int) {
+              func update(dayId: String, shiftId: String, minutes newMinutes: Int, orders newOrders: Int, earned overrideEarned: Double? = nil) {
                   guard canEdit(dayId) else { return }
                   let m = max(0, min(newMinutes, 24 * 60))
                   let o = max(0, newOrders)
@@ -4167,7 +4172,11 @@ jobs:
                   rec2.minutes[shiftId] = m
                   rec2.orders[shiftId] = o
                   rec2.totalOrders = rec2.orders.values.reduce(0, +)
-                  rec2.earned = (Double(rec2.totalOrders) * unitPrice * 100).rounded() / 100
+                  if let e = overrideEarned {
+                      rec2.earned = e
+                  } else if rec2.earned <= 0 {
+                      rec2.earned = (Double(rec2.totalOrders) * unitPrice * 100).rounded() / 100
+                  }
                   let list2 = list.filter { $0.id != dayId && Self.dash($0.id) != dayId }
                   var newList = list2
                   newList.append(rec2)
@@ -4233,6 +4242,7 @@ jobs:
                   let shiftId: String
                   let minutes: Int
                   let orders: Int
+                  let earned: Double
                   var id: String { dayId + "#" + shiftId }
               }
 
@@ -4278,8 +4288,9 @@ jobs:
                                        shiftName: shifts.shifts.first { $0.id == t.shiftId }?.name ?? "班次",
                                        targetOrders: shifts.shifts.first { $0.id == t.shiftId }?.targetOrders ?? 0,
                                        startMinutes: t.minutes,
-                                       startOrders: t.orders) { m, o in
-                          shifts.update(dayId: t.dayId, shiftId: t.shiftId, minutes: m, orders: o)
+                                       startOrders: t.orders,
+                                       startEarned: t.earned) { m, o, e in
+                          shifts.update(dayId: t.dayId, shiftId: t.shiftId, minutes: m, orders: o, earned: e)
                       }
                   }
               }
@@ -4399,7 +4410,7 @@ jobs:
                               .foregroundStyle(mOk && oOk ? Color.green : Color(white: 0.5))
                           if editable {
                               Button {
-                                  editing = EditTarget(dayId: d.id, shiftId: s.id, minutes: m, orders: o)
+                                  editing = EditTarget(dayId: d.id, shiftId: s.id, minutes: m, orders: o, earned: d.earned)
                               } label: {
                                   Image(systemName: "square.and.pencil")
                                       .font(.system(size: 11, weight: .bold))
@@ -4440,12 +4451,14 @@ jobs:
               let targetOrders: Int
               let startMinutes: Int
               let startOrders: Int
-              let onSave: (Int, Int) -> Void
+              let startEarned: Double
+              let onSave: (Int, Int, Double) -> Void
 
               @Environment(\.dismiss) private var dismiss
               @State private var hourText: String = ""
               @State private var minuteText: String = ""
               @State private var orderText: String = ""
+              @State private var earnedText: String = ""
 
               private var totalMinutes: Int {
                   let h = Int(hourText) ?? 0
@@ -4502,6 +4515,29 @@ jobs:
                                       }
                                   }
                               }
+
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 8) {
+                                      CardTitle(text: "这一天到手多少钱")
+                                      HStack(spacing: 4) {
+                                          Text("¥")
+                                              .font(.system(size: 16, weight: .heavy))
+                                              .foregroundStyle(Color(white: 0.45))
+                                          TextField("0", text: $earnedText)
+                                              .keyboardType(.decimalPad)
+                                              .font(.system(size: 24, weight: .heavy))
+                                              .foregroundStyle(didaInk)
+                                              .frame(width: 120)
+                                              .onChange(of: earnedText) { v in
+                                                  earnedText = v.filter { $0.isNumber || $0 == "." }
+                                              }
+                                          Spacer(minLength: 0)
+                                      }
+                                      Text("按平台的实收填，填了就不再按单价反算。")
+                                          .font(.system(size: 10))
+                                          .foregroundStyle(Color(white: 0.55))
+                                  }
+                              }
                           }
                           .padding(.horizontal, 16)
                           .padding(.top, 8)
@@ -4516,7 +4552,7 @@ jobs:
                           }
                           ToolbarItem(placement: .confirmationAction) {
                               Button("保存") {
-                                  onSave(totalMinutes, totalOrders)
+                                  onSave(totalMinutes, totalOrders, Double(earnedText) ?? startEarned)
                                   dismiss()
                               }
                               .fontWeight(.bold)
@@ -4531,6 +4567,7 @@ jobs:
                       hourText = String(startMinutes / 60)
                       minuteText = String(startMinutes % 60)
                       orderText = String(startOrders)
+                      earnedText = startEarned > 0 ? String(format: "%.2f", startEarned) : ""
                   }
               }
 
@@ -4776,10 +4813,10 @@ jobs:
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
                       }
                       .sheet(isPresented: $showTotalSheet) {
-                          MoneyInputSheet(title: "今天平台一共多少钱",
-                                          quick: [80, 120, 150, 180, 220],
-                                          confirmTitle: "存进今天") { v in
-                              manager.settle(v)
+                          SettleSheet(unitPrice: manager.unitPrice(),
+                                      startTotal: manager.settledTotal,
+                                      startOrders: manager.settledTotal == nil ? nil : manager.orders) { total, orders in
+                              manager.settle(total, orders: orders)
                           }
                       }
                   }
@@ -5437,6 +5474,174 @@ jobs:
                       ToolbarItemGroup(placement: .keyboard) {
                           Spacer()
                           Button("完成") { typing = false }
+                      }
+                  }
+              }
+          }
+
+          // MARK: - 收工结算：金额 + 单数
+
+          struct SettleSheet: View {
+              @Environment(\.dismiss) private var dismiss
+
+              var unitPrice: Double
+              var startTotal: Double?
+              var startOrders: Int?
+              var onConfirm: (Double, Int?) -> Void
+
+              @State private var totalText: String = ""
+              @State private var orderText: String = ""
+              @State private var orderTouched: Bool = false
+              @FocusState private var focus: Int?
+
+              private var total: Double { Double(totalText) ?? 0 }
+              private var autoOrders: Int {
+                  guard unitPrice > 0 else { return 0 }
+                  return Int((total / unitPrice).rounded())
+              }
+              private var finalOrders: Int? {
+                  if let v = Int(orderText), v > 0 { return v }
+                  return nil
+              }
+
+              var body: some View {
+                  VStack(spacing: 0) {
+                      HStack {
+                          Button("取消") { dismiss() }
+                              .font(.system(size: 15))
+                              .foregroundStyle(Color(white: 0.45))
+                          Spacer()
+                          Text("今天一共多少钱")
+                              .font(.system(size: 15, weight: .bold))
+                              .foregroundStyle(didaInk)
+                          Spacer()
+                          Button("存进今天") {
+                              onConfirm(total, finalOrders)
+                              dismiss()
+                          }
+                          .font(.system(size: 14, weight: .bold))
+                          .foregroundStyle(total > 0 ? .orange : Color(white: 0.75))
+                          .disabled(total <= 0)
+                      }
+                      .padding(.horizontal, 16)
+                      .padding(.vertical, 12)
+
+                      ScrollView {
+                          VStack(spacing: 14) {
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 6) {
+                                      CardTitle(text: "平台显示的总收入")
+                                      HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                          Text("¥")
+                                              .font(.system(size: 20, weight: .heavy))
+                                              .foregroundStyle(didaInk)
+                                          TextField("0", text: $totalText)
+                                              .keyboardType(.decimalPad)
+                                              .focused($focus, equals: 1)
+                                              .font(.system(size: 36, weight: .heavy))
+                                              .foregroundStyle(didaInk)
+                                              .onChange(of: totalText) { v in
+                                                  totalText = v.filter { $0.isNumber || $0 == "." }
+                                                  if !orderTouched {
+                                                      orderText = total > 0 ? String(autoOrders) : ""
+                                                  }
+                                              }
+                                      }
+                                  }
+                              }
+
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 8) {
+                                      HStack(spacing: 6) {
+                                          CardTitle(text: "跑了多少单")
+                                          Spacer(minLength: 0)
+                                          if !orderTouched && total > 0 {
+                                              Text("按单价自动折")
+                                                  .font(.system(size: 9.5))
+                                                  .foregroundStyle(Color(white: 0.55))
+                                          }
+                                      }
+                                      HStack(spacing: 6) {
+                                          TextField("0", text: $orderText)
+                                              .keyboardType(.numberPad)
+                                              .focused($focus, equals: 2)
+                                              .font(.system(size: 26, weight: .heavy))
+                                              .frame(width: 96)
+                                              .onChange(of: orderText) { v in
+                                                  let clean = v.filter { $0.isNumber }
+                                                  if clean != v { orderText = clean }
+                                                  if clean != String(autoOrders) { orderTouched = true }
+                                              }
+                                          Text("单")
+                                              .font(.system(size: 12, weight: .bold))
+                                              .foregroundStyle(Color(white: 0.45))
+                                          Spacer(minLength: 0)
+                                          if orderTouched {
+                                              Button {
+                                                  orderTouched = false
+                                                  orderText = String(autoOrders)
+                                              } label: {
+                                                  Text("恢复自动")
+                                                      .font(.system(size: 10, weight: .bold))
+                                                      .foregroundStyle(Color(white: 0.45))
+                                                      .padding(.horizontal, 9)
+                                                      .padding(.vertical, 5)
+                                                      .background(Color(white: 0.95), in: Capsule())
+                                              }
+                                              .buttonStyle(.plain)
+                                          }
+                                      }
+                                      Text("每天单价不一样就在这里改，平均 " + String(format: "%.2f", total > 0 && autoOrders > 0 ? total / Double(autoOrders) : unitPrice) + " 元/单")
+                                          .font(.system(size: 10))
+                                          .foregroundStyle(Color(white: 0.55))
+                                  }
+                              }
+
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 10) {
+                                      CardTitle(text: "常用金额")
+                                      ScrollView(.horizontal, showsIndicators: false) {
+                                          HStack(spacing: 8) {
+                                              ForEach([150, 180, 200, 216, 240, 300], id: \.self) { v in
+                                                  Button {
+                                                      totalText = String(v)
+                                                  } label: {
+                                                      Text(String(v))
+                                                          .font(.system(size: 13, weight: .bold))
+                                                          .foregroundStyle(Int(total) == v ? didaInk : Color(white: 0.4))
+                                                          .padding(.horizontal, 14)
+                                                          .padding(.vertical, 9)
+                                                          .background(
+                                                              Int(total) == v ? didaYellow : Color(white: 0.95),
+                                                              in: Capsule()
+                                                          )
+                                                  }
+                                                  .buttonStyle(.plain)
+                                              }
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 4)
+                          .padding(.bottom, 20)
+                      }
+                  }
+                  .background(Color.white)
+                  .onAppear {
+                      if let t = startTotal {
+                          totalText = String(format: "%.0f", t)
+                          orderText = String(startOrders ?? 0)
+                          orderTouched = true
+                      } else {
+                          focus = 1
+                      }
+                  }
+                  .toolbar {
+                      ToolbarItemGroup(placement: .keyboard) {
+                          Spacer()
+                          Button("完成") { focus = nil }
                       }
                   }
               }
