@@ -3952,8 +3952,8 @@ jobs:
               let name: String
               let start: Int          // 当天第几分钟
               let end: Int
-              let targetMinutes: Int
-              let targetOrders: Int
+              var targetMinutes: Int
+              var targetOrders: Int
 
               var timeText: String {
                   Shift.hhmm(start) + "~" + Shift.hhmm(end)
@@ -3977,7 +3977,7 @@ jobs:
 
               static let shared = ShiftStore()
 
-              let shifts: [Shift] = [
+              @Published private(set) var shifts: [Shift] = [
                   Shift(id: "noon", name: "午高峰", start: 10 * 60 + 30, end: 13 * 60 + 30,
                         targetMinutes: 150, targetOrders: 17),
                   Shift(id: "tea1", name: "下午茶1", start: 13 * 60 + 30, end: 15 * 60 + 30,
@@ -3987,6 +3987,32 @@ jobs:
                   Shift(id: "night1", name: "夜宵1", start: 20 * 60, end: 22 * 60,
                         targetMinutes: 90, targetOrders: 10)
               ]
+
+              /// 读出各班的默认排班，再用本机存过的目标单数覆盖
+              static func makeShifts() -> [Shift] {
+                  var list: [Shift] = [
+                      Shift(id: "noon", name: "午高峰", start: 10 * 60 + 30, end: 13 * 60 + 30,
+                            targetMinutes: 150, targetOrders: 17),
+                      Shift(id: "tea1", name: "下午茶1", start: 13 * 60 + 30, end: 15 * 60 + 30,
+                            targetMinutes: 90, targetOrders: 10),
+                      Shift(id: "evening", name: "晚高峰", start: 17 * 60 + 30, end: 20 * 60,
+                            targetMinutes: 120, targetOrders: 13),
+                      Shift(id: "night1", name: "夜宵1", start: 20 * 60, end: 22 * 60,
+                            targetMinutes: 90, targetOrders: 10)
+                  ]
+                  for i in list.indices {
+                      let v = UserDefaults.standard.integer(forKey: "shift." + list[i].id + ".targetOrders")
+                      if v > 0 { list[i].targetOrders = v }
+                  }
+                  return list
+              }
+
+              /// 自己设某个班次的目标单数
+              func setTarget(shiftId: String, orders: Int) {
+                  guard orders > 0, orders <= 99 else { return }
+                  UserDefaults.standard.set(orders, forKey: "shift." + shiftId + ".targetOrders")
+                  shifts = Self.makeShifts()
+              }
 
               /// 一键跑满：时长、单数都顶到目标
               func fillToTarget(_ shiftId: String) {
@@ -4015,6 +4041,7 @@ jobs:
               private var lastOrders: Int = 0
 
               private init() {
+                  shifts = Self.makeShifts()
                   dayKey = Self.todayKey()
                   reload()
                   lastOrders = UserDefaults.standard.integer(forKey: "todayOrders")
@@ -4796,6 +4823,7 @@ jobs:
               @AppStorage("ordersPerHour") private var ordersPerHour: Double = 6
               @AppStorage("targetIncome") private var targetIncome: Double = 180
               @State private var showTotalSheet = false
+              @State private var showTargetSheet = false
 
               private var isWorking: Bool { manager.isRunning }
 
@@ -4828,6 +4856,9 @@ jobs:
                       .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
                       }
+                      .sheet(isPresented: $showTargetSheet) {
+                          ShiftTargetSheet()
+                      }
                       .sheet(isPresented: $showTotalSheet) {
                           SettleSheet(unitPrice: manager.unitPrice(),
                                       startTotal: manager.settledTotal,
@@ -4856,7 +4887,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v11.3 · 本地版")
+                          Text("v11.4 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -4886,6 +4917,14 @@ jobs:
                           HStack(spacing: 6) {
                               CardTitle(text: "今日班次")
                               Spacer(minLength: 0)
+                              Button {
+                                  showTargetSheet = true
+                              } label: {
+                                  Text("目标")
+                                      .font(.system(size: 10.5, weight: .bold))
+                                      .foregroundStyle(Color(white: 0.45))
+                              }
+                              .buttonStyle(.plain)
                               NavigationLink {
                                   ShiftHistoryView()
                               } label: {
@@ -4928,19 +4967,6 @@ jobs:
                                   .padding(.horizontal, 7)
                                   .padding(.vertical, 3)
                                   .background(didaYellow, in: Capsule())
-                          }
-                          if done < s.targetMinutes || cnt < s.targetOrders {
-                              Button {
-                                  shifts.fillToTarget(s.id)
-                              } label: {
-                                  Text("跑满")
-                                      .font(.system(size: 9.5, weight: .black))
-                                      .foregroundStyle(didaInk)
-                                      .padding(.horizontal, 8)
-                                      .padding(.vertical, 3)
-                                      .background(Color(white: 0.93), in: Capsule())
-                              }
-                              .buttonStyle(.plain)
                           }
                       }
                       HStack(spacing: 6) {
@@ -5671,6 +5697,101 @@ jobs:
                       ToolbarItemGroup(placement: .keyboard) {
                           Spacer()
                           Button("完成") { focus = nil }
+                      }
+                  }
+              }
+          }
+
+          // MARK: - 班次目标（自己定每天每班跑多少单）
+
+          struct ShiftTargetSheet: View {
+              @Environment(\.dismiss) private var dismiss
+              @ObservedObject private var shifts = ShiftStore.shared
+
+              @State private var texts: [String: String] = [:]
+
+              private var total: Int {
+                  shifts.shifts.reduce(0) { $0 + (Int(texts[$1.id] ?? "") ?? 0) }
+              }
+
+              var body: some View {
+                  VStack(spacing: 0) {
+                      HStack {
+                          Button("取消") { dismiss() }
+                              .font(.system(size: 15))
+                              .foregroundStyle(Color(white: 0.45))
+                          Spacer()
+                          Text("每班目标单数")
+                              .font(.system(size: 15, weight: .bold))
+                              .foregroundStyle(didaInk)
+                          Spacer()
+                          Button("保存") {
+                              for s in shifts.shifts {
+                                  if let v = Int(texts[s.id] ?? ""), v > 0 {
+                                      shifts.setTarget(shiftId: s.id, orders: v)
+                                  }
+                              }
+                              dismiss()
+                          }
+                          .font(.system(size: 14, weight: .bold))
+                          .foregroundStyle(.orange)
+                      }
+                      .padding(.horizontal, 16)
+                      .padding(.vertical, 12)
+
+                      ScrollView {
+                          VStack(spacing: 14) {
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 4) {
+                                      CardTitle(text: "一天合计 " + String(total) + " 单")
+                                      Text("按时段实际能力填，进度条就按这个算达标。")
+                                          .font(.system(size: 10.5))
+                                          .foregroundStyle(Color(white: 0.55))
+                                  }
+                              }
+
+                              DidaCard {
+                                  VStack(spacing: 12) {
+                                      ForEach(shifts.shifts) { s in
+                                          HStack(spacing: 8) {
+                                              VStack(alignment: .leading, spacing: 2) {
+                                                  Text(s.name)
+                                                      .font(.system(size: 13, weight: .bold))
+                                                      .foregroundStyle(didaInk)
+                                                  Text(s.timeText)
+                                                      .font(.system(size: 9.5))
+                                                      .foregroundStyle(Color(white: 0.6))
+                                              }
+                                              Spacer(minLength: 0)
+                                              TextField("0", text: Binding(
+                                                  get: { texts[s.id] ?? String(s.targetOrders) },
+                                                  set: { v in
+                                                      texts[s.id] = v.filter { $0.isNumber }
+                                                  }
+                                              ))
+                                              .keyboardType(.numberPad)
+                                              .multilineTextAlignment(.center)
+                                              .font(.system(size: 20, weight: .heavy))
+                                              .frame(width: 54)
+                                              .padding(.vertical, 6)
+                                              .background(Color(white: 0.94), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                              Text("单")
+                                                  .font(.system(size: 11, weight: .bold))
+                                                  .foregroundStyle(Color(white: 0.45))
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 4)
+                          .padding(.bottom, 20)
+                      }
+                  }
+                  .background(Color.white)
+                  .onAppear {
+                      for s in shifts.shifts {
+                          texts[s.id] = String(s.targetOrders)
                       }
                   }
               }
