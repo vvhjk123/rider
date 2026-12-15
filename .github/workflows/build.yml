@@ -3979,14 +3979,30 @@ jobs:
 
               let shifts: [Shift] = [
                   Shift(id: "noon", name: "午高峰", start: 10 * 60 + 30, end: 13 * 60 + 30,
-                        targetMinutes: 150, targetOrders: 9),
+                        targetMinutes: 150, targetOrders: 17),
                   Shift(id: "tea1", name: "下午茶1", start: 13 * 60 + 30, end: 15 * 60 + 30,
-                        targetMinutes: 90, targetOrders: 3),
+                        targetMinutes: 90, targetOrders: 10),
                   Shift(id: "evening", name: "晚高峰", start: 17 * 60 + 30, end: 20 * 60,
-                        targetMinutes: 120, targetOrders: 7),
+                        targetMinutes: 120, targetOrders: 13),
                   Shift(id: "night1", name: "夜宵1", start: 20 * 60, end: 22 * 60,
-                        targetMinutes: 90, targetOrders: 3)
+                        targetMinutes: 90, targetOrders: 10)
               ]
+
+              /// 一键跑满：时长、单数都顶到目标
+              func fillToTarget(_ shiftId: String) {
+                  guard let s = shifts.first(where: { $0.id == shiftId }) else { return }
+                  let m = max(minutes[shiftId, default: 0], s.targetMinutes)
+                  let o = max(orders[shiftId, default: 0], s.targetOrders)
+                  bump(shiftId, "minutes", m)
+                  bump(shiftId, "orders", o)
+              }
+
+              /// 今天四班全跑满
+              func fillToday() {
+                  for s in shifts {
+                      fillToTarget(s.id)
+                  }
+              }
 
               @Published private(set) var history: [DayRecord] = ShiftStore.loadHistory()
               @Published private(set) var todayEarned: Double = UserDefaults.standard.double(forKey: "shift.today.earned")
@@ -4840,7 +4856,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v11.0 · 本地版")
+                          Text("v11.3 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -4912,6 +4928,19 @@ jobs:
                                   .padding(.horizontal, 7)
                                   .padding(.vertical, 3)
                                   .background(didaYellow, in: Capsule())
+                          }
+                          if done < s.targetMinutes || cnt < s.targetOrders {
+                              Button {
+                                  shifts.fillToTarget(s.id)
+                              } label: {
+                                  Text("跑满")
+                                      .font(.system(size: 9.5, weight: .black))
+                                      .foregroundStyle(didaInk)
+                                      .padding(.horizontal, 8)
+                                      .padding(.vertical, 3)
+                                      .background(Color(white: 0.93), in: Capsule())
+                              }
+                              .buttonStyle(.plain)
                           }
                       }
                       HStack(spacing: 6) {
