@@ -4014,7 +4014,7 @@ jobs:
                   }
                   let done = o.values.reduce(0, +)
                   guard done > 0 || m.values.reduce(0, +) > 0 else { return }
-                  let rec = DayRecord(id: dayKey, minutes: m, orders: o,
+                  let rec = DayRecord(id: Self.dash(dayKey), minutes: m, orders: o,
                                       earned: earned, totalOrders: done)
                   var list = history.filter { $0.id != rec.id }
                   list.append(rec)
@@ -4044,7 +4044,7 @@ jobs:
                       o[s.id] = orders[s.id, default: 0]
                       m[s.id] = minutes[s.id, default: 0]
                   }
-                  return DayRecord(id: dayKey, minutes: m, orders: o,
+                  return DayRecord(id: Self.dash(dayKey), minutes: m, orders: o,
                                    earned: todayEarned, totalOrders: o.values.reduce(0, +))
               }
 
@@ -4099,6 +4099,84 @@ jobs:
                   shift(at: Date())?.id
               }
 
+              // MARK: - 手动修改（只允许最近 7 天）
+
+              /// yyyyMMdd -> yyyy-MM-dd
+              static func dash(_ compact: String) -> String {
+                  guard compact.count == 8 else { return compact }
+                  let i1 = compact.index(compact.startIndex, offsetBy: 4)
+                  let i2 = compact.index(compact.startIndex, offsetBy: 6)
+                  return compact[..<i1] + "-" + compact[i1..<i2] + "-" + compact[i2...]
+              }
+
+              static func parseDay(_ id: String) -> Date? {
+                  let f = DateFormatter()
+                  f.dateFormat = id.contains("-") ? "yyyy-MM-dd" : "yyyyMMdd"
+                  return f.date(from: id)
+              }
+
+              /// 最近 7 天（含今天）才让改
+              func canEdit(_ dayId: String) -> Bool {
+                  guard let d = Self.parseDay(dayId) else { return false }
+                  let cal = Calendar.current
+                  let day = cal.startOfDay(for: d)
+                  let today = cal.startOfDay(for: Date())
+                  guard let diff = cal.dateComponents([.day], from: day, to: today).day else { return false }
+                  return diff >= 0 && diff <= 6
+              }
+
+              /// 最近 7 天的日期串（含今天），从新到旧
+              func recentDayIds() -> [String] {
+                  let cal = Calendar.current
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyy-MM-dd"
+                  return (0..<7).map { off in
+                      let d = cal.date(byAdding: .day, value: -off, to: Date()) ?? Date()
+                      return f.string(from: d)
+                  }
+              }
+
+              private var unitPrice: Double {
+                  let v = UserDefaults.standard.double(forKey: "basePrice")
+                  return v > 0 ? v : 2.5
+              }
+
+              /// 改某天某个班次的时长和单数
+              func update(dayId: String, shiftId: String, minutes newMinutes: Int, orders newOrders: Int) {
+                  guard canEdit(dayId) else { return }
+                  let m = max(0, min(newMinutes, 24 * 60))
+                  let o = max(0, newOrders)
+
+                  let isToday = (Self.dash(dayKey) == dayId)
+                      || (dayKey == dayId.replacingOccurrences(of: "-", with: ""))
+                  if isToday {
+                      bump(shiftId, "minutes", m)
+                      bump(shiftId, "orders", o)
+                      return
+                  }
+
+                  let list = history
+                  let rec: DayRecord
+                  if let idx = list.firstIndex(where: { $0.id == dayId || Self.dash($0.id) == dayId }) {
+                      rec = list[idx]
+                  } else {
+                      rec = DayRecord(id: dayId, minutes: [:], orders: [:], earned: 0, totalOrders: 0)
+                  }
+                  var rec2 = rec
+                  rec2.id = dayId
+                  rec2.minutes[shiftId] = m
+                  rec2.orders[shiftId] = o
+                  rec2.totalOrders = rec2.orders.values.reduce(0, +)
+                  rec2.earned = (Double(rec2.totalOrders) * unitPrice * 100).rounded() / 100
+                  let list2 = list.filter { $0.id != dayId && Self.dash($0.id) != dayId }
+                  var newList = list2
+                  newList.append(rec2)
+                  newList.sort { $0.id > $1.id }
+                  if newList.count > 90 { newList = Array(newList.prefix(90)) }
+                  history = newList
+                  saveHistory()
+              }
+
               func ordersOf(_ id: String) -> Int { orders[id, default: 0] }
               func minutesOf(_ id: String) -> Int { minutes[id, default: 0] }
 
@@ -4139,20 +4217,39 @@ jobs:
           //
           //  ShiftHistoryView.swift
           //  班次记录：按天留存每个班次的在线时长与完单量
+          //  最近 7 天（含今天）可以直接点开修改
           //
 
           import SwiftUI
+          import UIKit
 
           struct ShiftHistoryView: View {
               @ObservedObject private var shifts = ShiftStore.shared
               @State private var expanded: Set<String> = []
+              @State private var editing: EditTarget?
 
+              struct EditTarget: Identifiable {
+                  let dayId: String
+                  let shiftId: String
+                  let minutes: Int
+                  let orders: Int
+                  var id: String { dayId + "#" + shiftId }
+              }
+
+              /// 最近 7 天（没记录的也占一张空卡，方便补），后面接更早的历史
               private var days: [DayRecord] {
-                  var list = shifts.history
-                  let today = shifts.todayRecord
-                  if today.totalOrders > 0 || today.totalMinutes > 0 {
-                      list.insert(today, at: 0)
+                  var list: [DayRecord] = []
+                  for id in shifts.recentDayIds() {
+                      if let rec = shifts.history.first(where: { $0.id == id }) {
+                          list.append(rec)
+                      } else if id == shifts.todayRecord.id {
+                          list.append(shifts.todayRecord)
+                      } else {
+                          list.append(DayRecord(id: id, minutes: [:], orders: [:], earned: 0, totalOrders: 0))
+                      }
                   }
+                  let older = shifts.history.filter { !shifts.recentDayIds().contains($0.id) }.sorted { $0.id > $1.id }
+                  list.append(contentsOf: older)
                   return list
               }
 
@@ -4160,17 +4257,13 @@ jobs:
                   ScrollView {
                       VStack(spacing: 14) {
                           summaryCard
-                          if days.isEmpty {
-                              DidaCard {
-                                  Text("还没有记录。上班跑完一天，第二天这里就会出现前一天的各班次数据。")
-                                      .font(.system(size: 11.5))
-                                      .foregroundStyle(Color(white: 0.58))
-                              }
-                          } else {
-                              ForEach(days) { d in
-                                  dayCard(d)
-                              }
+                          ForEach(days) { d in
+                              dayCard(d)
                           }
+                          Text("最近 7 天可以点开改，改完时长和单数会重新算收入。")
+                              .font(.system(size: 10.5))
+                              .foregroundStyle(Color(white: 0.55))
+                              .padding(.top, 2)
                       }
                       .padding(.horizontal, 16)
                       .padding(.top, 6)
@@ -4179,6 +4272,16 @@ jobs:
                   .background(Color.white)
                   .navigationTitle("班次记录")
                   .navigationBarTitleDisplayMode(.inline)
+                  .sheet(item: $editing) { t in
+                      ShiftEditorSheet(dayId: t.dayId,
+                                       shiftId: t.shiftId,
+                                       shiftName: shifts.shifts.first { $0.id == t.shiftId }?.name ?? "班次",
+                                       targetOrders: shifts.shifts.first { $0.id == t.shiftId }?.targetOrders ?? 0,
+                                       startMinutes: t.minutes,
+                                       startOrders: t.orders) { m, o in
+                          shifts.update(dayId: t.dayId, shiftId: t.shiftId, minutes: m, orders: o)
+                      }
+                  }
               }
 
               private var summaryCard: some View {
@@ -4186,12 +4289,13 @@ jobs:
                   let mins = last7.reduce(0) { $0 + $1.totalMinutes }
                   let orders = last7.reduce(0) { $0 + $1.totalOrders }
                   let money = last7.reduce(0) { $0 + $1.earned }
+                  let active = last7.filter { $0.totalMinutes > 0 || $0.totalOrders > 0 }.count
                   return DidaCard {
                       VStack(alignment: .leading, spacing: 12) {
                           HStack(spacing: 6) {
                               CardTitle(text: "最近 7 天")
                               Spacer(minLength: 0)
-                              Text(String(last7.count) + " 天有记录")
+                              Text(String(active) + " 天有记录")
                                   .font(.system(size: 10))
                                   .foregroundStyle(Color(white: 0.6))
                           }
@@ -4221,6 +4325,8 @@ jobs:
 
               private func dayCard(_ d: DayRecord) -> some View {
                   let open = expanded.contains(d.id)
+                  let editable = shifts.canEdit(d.id)
+                  let empty = d.totalMinutes == 0 && d.totalOrders == 0
                   return DidaCard {
                       VStack(alignment: .leading, spacing: 10) {
                           Button {
@@ -4229,7 +4335,7 @@ jobs:
                               HStack(spacing: 8) {
                                   Text(dayText(d.id))
                                       .font(.system(size: 14, weight: .bold))
-                                      .foregroundStyle(didaInk)
+                                      .foregroundStyle(empty ? Color(white: 0.55) : didaInk)
                                   if d.id == shifts.todayRecord.id {
                                       Text("今天")
                                           .font(.system(size: 9.5, weight: .bold))
@@ -4239,11 +4345,17 @@ jobs:
                                           .background(didaYellow, in: Capsule())
                                   }
                                   Spacer(minLength: 0)
-                                  Text(hhmm(d.totalMinutes) + " · " + String(d.totalOrders) + " 单 · ¥"
-                                       + String(format: "%.0f", d.earned))
-                                      .font(.system(size: 10.5, weight: .semibold))
-                                      .foregroundStyle(Color(white: 0.5))
-                                      .lineLimit(1)
+                                  if empty {
+                                      Text(editable ? "空 · 点开补" : "没跑")
+                                          .font(.system(size: 10.5, weight: .semibold))
+                                          .foregroundStyle(Color(white: 0.62))
+                                  } else {
+                                      Text(hhmm(d.totalMinutes) + " · " + String(d.totalOrders) + " 单 · ¥"
+                                           + String(format: "%.0f", d.earned))
+                                          .font(.system(size: 10.5, weight: .semibold))
+                                          .foregroundStyle(Color(white: 0.5))
+                                          .lineLimit(1)
+                                  }
                                   Image(systemName: open ? "chevron.up" : "chevron.down")
                                       .font(.system(size: 9, weight: .bold))
                                       .foregroundStyle(Color(white: 0.65))
@@ -4252,16 +4364,21 @@ jobs:
                           }
                           .buttonStyle(.plain)
 
-                          if open {
+                          if open || empty {
                               ForEach(shifts.shifts) { s in
-                                  shiftLine(d, s)
+                                  shiftLine(d, s, editable: editable)
+                              }
+                              if !editable {
+                                  Text("超过 7 天了，只留看不改。")
+                                      .font(.system(size: 10))
+                                      .foregroundStyle(Color(white: 0.6))
                               }
                           }
                       }
                   }
               }
 
-              private func shiftLine(_ d: DayRecord, _ s: Shift) -> some View {
+              private func shiftLine(_ d: DayRecord, _ s: Shift, editable: Bool) -> some View {
                   let m = d.minutesOf(s.id)
                   let o = d.ordersOf(s.id)
                   let mRatio = min(1, Double(m) / Double(max(1, s.targetMinutes)))
@@ -4280,6 +4397,18 @@ jobs:
                           Text((mOk ? "✓ " : "") + hhmm(m) + " · " + String(o) + "/" + String(s.targetOrders) + " 单")
                               .font(.system(size: 10, weight: .semibold))
                               .foregroundStyle(mOk && oOk ? Color.green : Color(white: 0.5))
+                          if editable {
+                              Button {
+                                  editing = EditTarget(dayId: d.id, shiftId: s.id, minutes: m, orders: o)
+                              } label: {
+                                  Image(systemName: "square.and.pencil")
+                                      .font(.system(size: 11, weight: .bold))
+                                      .foregroundStyle(Color(white: 0.4))
+                                      .padding(6)
+                                      .background(Color(white: 0.94), in: Circle())
+                              }
+                              .buttonStyle(.plain)
+                          }
                       }
                       BarLine(ratio: mRatio, color: mOk ? .green : Color(white: 0.35))
                       BarLine(ratio: oRatio, color: oOk ? .orange : Color(white: 0.8))
@@ -4288,9 +4417,7 @@ jobs:
               }
 
               private func dayText(_ id: String) -> String {
-                  let f = DateFormatter()
-                  f.dateFormat = "yyyy-MM-dd"
-                  guard let d = f.date(from: id) else { return id }
+                  guard let d = ShiftStore.parseDay(id) else { return id }
                   let g = DateFormatter()
                   g.locale = Locale(identifier: "zh_CN")
                   g.dateFormat = "M月d日 EEE"
@@ -4301,6 +4428,163 @@ jobs:
                   let h = minutes / 60
                   let m = minutes % 60
                   return String(h) + "时" + String(m) + "分"
+              }
+          }
+
+          // MARK: - 改一个班次
+
+          struct ShiftEditorSheet: View {
+              let dayId: String
+              let shiftId: String
+              let shiftName: String
+              let targetOrders: Int
+              let startMinutes: Int
+              let startOrders: Int
+              let onSave: (Int, Int) -> Void
+
+              @Environment(\.dismiss) private var dismiss
+              @State private var hourText: String = ""
+              @State private var minuteText: String = ""
+              @State private var orderText: String = ""
+
+              private var totalMinutes: Int {
+                  let h = Int(hourText) ?? 0
+                  let m = Int(minuteText) ?? 0
+                  let v = h * 60 + max(0, min(59, m))
+                  return max(0, min(24 * 60, v))
+              }
+
+              private var totalOrders: Int { max(0, Int(orderText) ?? 0) }
+
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(spacing: 14) {
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 10) {
+                                      Text(shiftName + " · " + dayText)
+                                          .font(.system(size: 15, weight: .bold))
+                                          .foregroundStyle(didaInk)
+                                      Text("改完按「保存」，这一天会重新合计。")
+                                          .font(.system(size: 10.5))
+                                          .foregroundStyle(Color(white: 0.55))
+                                  }
+                              }
+
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 10) {
+                                      CardTitle(text: "在线多久")
+                                      HStack(spacing: 6) {
+                                          field($hourText, unit: "时")
+                                          field($minuteText, unit: "分")
+                                      }
+                                      Text("合计 " + String(totalMinutes / 60) + " 时 " + String(totalMinutes % 60) + " 分")
+                                          .font(.system(size: 10))
+                                          .foregroundStyle(Color(white: 0.55))
+                                      chips([30, 60, 90, 120, 150, 180]) { v in
+                                          hourText = String(v / 60)
+                                          minuteText = String(v % 60)
+                                      }
+                                  }
+                              }
+
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 10) {
+                                      CardTitle(text: "跑了多少单")
+                                      HStack(spacing: 8) {
+                                          field($orderText, unit: "单")
+                                          Text("/ 目标 " + String(targetOrders) + " 单")
+                                              .font(.system(size: 10.5))
+                                              .foregroundStyle(Color(white: 0.55))
+                                      }
+                                      chips([1, 3, 5, 7, 9, 12]) { v in
+                                          orderText = String(v)
+                                      }
+                                  }
+                              }
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 8)
+                          .padding(.bottom, 20)
+                      }
+                      .background(Color.white)
+                      .navigationTitle("改这一班")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("取消") { dismiss() }
+                          }
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("保存") {
+                                  onSave(totalMinutes, totalOrders)
+                                  dismiss()
+                              }
+                              .fontWeight(.bold)
+                          }
+                          ToolbarItemGroup(placement: .keyboard) {
+                              Spacer()
+                              Button("完成") { hideKeyboard() }
+                          }
+                      }
+                  }
+                  .onAppear {
+                      hourText = String(startMinutes / 60)
+                      minuteText = String(startMinutes % 60)
+                      orderText = String(startOrders)
+                  }
+              }
+
+              private func field(_ text: Binding<String>, unit: String) -> some View {
+                  HStack(spacing: 4) {
+                      TextField("0", text: text)
+                          .keyboardType(.numberPad)
+                          .onChange(of: text.wrappedValue) { newValue in
+                              let clean = newValue.filter { $0.isNumber }
+                              if clean != newValue { text.wrappedValue = clean }
+                          }
+                          .multilineTextAlignment(.center)
+                          .font(.system(size: 22, weight: .heavy))
+                          .frame(width: 62)
+                      Text(unit)
+                          .font(.system(size: 12, weight: .bold))
+                          .foregroundStyle(Color(white: 0.45))
+                  }
+                  .padding(.vertical, 8)
+                  .padding(.horizontal, 10)
+                  .background(Color(white: 0.94), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+              }
+
+              private func chips(_ values: [Int], tap: @escaping (Int) -> Void) -> some View {
+                  ScrollView(.horizontal, showsIndicators: false) {
+                      HStack(spacing: 6) {
+                          ForEach(values, id: \.self) { v in
+                              Button {
+                                  tap(v)
+                              } label: {
+                                  Text(String(v))
+                                      .font(.system(size: 12, weight: .semibold))
+                                      .foregroundStyle(Color(white: 0.3))
+                                      .padding(.horizontal, 11)
+                                      .padding(.vertical, 6)
+                                      .background(Color(white: 0.95), in: Capsule())
+                              }
+                              .buttonStyle(.plain)
+                          }
+                      }
+                  }
+              }
+
+              private var dayText: String {
+                  guard let d = ShiftStore.parseDay(dayId) else { return dayId }
+                  let g = DateFormatter()
+                  g.locale = Locale(identifier: "zh_CN")
+                  g.dateFormat = "M月d日"
+                  return g.string(from: d)
+              }
+
+              private func hideKeyboard() {
+                  UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                  to: nil, from: nil, for: nil)
               }
           }
           SWIFT_V
@@ -9500,7 +9784,7 @@ jobs:
                   }
                   let done = o.values.reduce(0, +)
                   guard done > 0 || m.values.reduce(0, +) > 0 else { return }
-                  let rec = DayRecord(id: dayKey, minutes: m, orders: o,
+                  let rec = DayRecord(id: Self.dash(dayKey), minutes: m, orders: o,
                                       earned: earned, totalOrders: done)
                   var list = history.filter { $0.id != rec.id }
                   list.append(rec)
@@ -9530,7 +9814,7 @@ jobs:
                       o[s.id] = orders[s.id, default: 0]
                       m[s.id] = minutes[s.id, default: 0]
                   }
-                  return DayRecord(id: dayKey, minutes: m, orders: o,
+                  return DayRecord(id: Self.dash(dayKey), minutes: m, orders: o,
                                    earned: todayEarned, totalOrders: o.values.reduce(0, +))
               }
 
@@ -9585,6 +9869,84 @@ jobs:
                   shift(at: Date())?.id
               }
 
+              // MARK: - 手动修改（只允许最近 7 天）
+
+              /// yyyyMMdd -> yyyy-MM-dd
+              static func dash(_ compact: String) -> String {
+                  guard compact.count == 8 else { return compact }
+                  let i1 = compact.index(compact.startIndex, offsetBy: 4)
+                  let i2 = compact.index(compact.startIndex, offsetBy: 6)
+                  return compact[..<i1] + "-" + compact[i1..<i2] + "-" + compact[i2...]
+              }
+
+              static func parseDay(_ id: String) -> Date? {
+                  let f = DateFormatter()
+                  f.dateFormat = id.contains("-") ? "yyyy-MM-dd" : "yyyyMMdd"
+                  return f.date(from: id)
+              }
+
+              /// 最近 7 天（含今天）才让改
+              func canEdit(_ dayId: String) -> Bool {
+                  guard let d = Self.parseDay(dayId) else { return false }
+                  let cal = Calendar.current
+                  let day = cal.startOfDay(for: d)
+                  let today = cal.startOfDay(for: Date())
+                  guard let diff = cal.dateComponents([.day], from: day, to: today).day else { return false }
+                  return diff >= 0 && diff <= 6
+              }
+
+              /// 最近 7 天的日期串（含今天），从新到旧
+              func recentDayIds() -> [String] {
+                  let cal = Calendar.current
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyy-MM-dd"
+                  return (0..<7).map { off in
+                      let d = cal.date(byAdding: .day, value: -off, to: Date()) ?? Date()
+                      return f.string(from: d)
+                  }
+              }
+
+              private var unitPrice: Double {
+                  let v = UserDefaults.standard.double(forKey: "basePrice")
+                  return v > 0 ? v : 2.5
+              }
+
+              /// 改某天某个班次的时长和单数
+              func update(dayId: String, shiftId: String, minutes newMinutes: Int, orders newOrders: Int) {
+                  guard canEdit(dayId) else { return }
+                  let m = max(0, min(newMinutes, 24 * 60))
+                  let o = max(0, newOrders)
+
+                  let isToday = (Self.dash(dayKey) == dayId)
+                      || (dayKey == dayId.replacingOccurrences(of: "-", with: ""))
+                  if isToday {
+                      bump(shiftId, "minutes", m)
+                      bump(shiftId, "orders", o)
+                      return
+                  }
+
+                  let list = history
+                  let rec: DayRecord
+                  if let idx = list.firstIndex(where: { $0.id == dayId || Self.dash($0.id) == dayId }) {
+                      rec = list[idx]
+                  } else {
+                      rec = DayRecord(id: dayId, minutes: [:], orders: [:], earned: 0, totalOrders: 0)
+                  }
+                  var rec2 = rec
+                  rec2.id = dayId
+                  rec2.minutes[shiftId] = m
+                  rec2.orders[shiftId] = o
+                  rec2.totalOrders = rec2.orders.values.reduce(0, +)
+                  rec2.earned = (Double(rec2.totalOrders) * unitPrice * 100).rounded() / 100
+                  let list2 = list.filter { $0.id != dayId && Self.dash($0.id) != dayId }
+                  var newList = list2
+                  newList.append(rec2)
+                  newList.sort { $0.id > $1.id }
+                  if newList.count > 90 { newList = Array(newList.prefix(90)) }
+                  history = newList
+                  saveHistory()
+              }
+
               func ordersOf(_ id: String) -> Int { orders[id, default: 0] }
               func minutesOf(_ id: String) -> Int { minutes[id, default: 0] }
 
@@ -9625,20 +9987,39 @@ jobs:
           //
           //  ShiftHistoryView.swift
           //  班次记录：按天留存每个班次的在线时长与完单量
+          //  最近 7 天（含今天）可以直接点开修改
           //
 
           import SwiftUI
+          import UIKit
 
           struct ShiftHistoryView: View {
               @ObservedObject private var shifts = ShiftStore.shared
               @State private var expanded: Set<String> = []
+              @State private var editing: EditTarget?
 
+              struct EditTarget: Identifiable {
+                  let dayId: String
+                  let shiftId: String
+                  let minutes: Int
+                  let orders: Int
+                  var id: String { dayId + "#" + shiftId }
+              }
+
+              /// 最近 7 天（没记录的也占一张空卡，方便补），后面接更早的历史
               private var days: [DayRecord] {
-                  var list = shifts.history
-                  let today = shifts.todayRecord
-                  if today.totalOrders > 0 || today.totalMinutes > 0 {
-                      list.insert(today, at: 0)
+                  var list: [DayRecord] = []
+                  for id in shifts.recentDayIds() {
+                      if let rec = shifts.history.first(where: { $0.id == id }) {
+                          list.append(rec)
+                      } else if id == shifts.todayRecord.id {
+                          list.append(shifts.todayRecord)
+                      } else {
+                          list.append(DayRecord(id: id, minutes: [:], orders: [:], earned: 0, totalOrders: 0))
+                      }
                   }
+                  let older = shifts.history.filter { !shifts.recentDayIds().contains($0.id) }.sorted { $0.id > $1.id }
+                  list.append(contentsOf: older)
                   return list
               }
 
@@ -9646,17 +10027,13 @@ jobs:
                   ScrollView {
                       VStack(spacing: 14) {
                           summaryCard
-                          if days.isEmpty {
-                              DidaCard {
-                                  Text("还没有记录。上班跑完一天，第二天这里就会出现前一天的各班次数据。")
-                                      .font(.system(size: 11.5))
-                                      .foregroundStyle(Color(white: 0.58))
-                              }
-                          } else {
-                              ForEach(days) { d in
-                                  dayCard(d)
-                              }
+                          ForEach(days) { d in
+                              dayCard(d)
                           }
+                          Text("最近 7 天可以点开改，改完时长和单数会重新算收入。")
+                              .font(.system(size: 10.5))
+                              .foregroundStyle(Color(white: 0.55))
+                              .padding(.top, 2)
                       }
                       .padding(.horizontal, 16)
                       .padding(.top, 6)
@@ -9665,6 +10042,16 @@ jobs:
                   .background(Color.white)
                   .navigationTitle("班次记录")
                   .navigationBarTitleDisplayMode(.inline)
+                  .sheet(item: $editing) { t in
+                      ShiftEditorSheet(dayId: t.dayId,
+                                       shiftId: t.shiftId,
+                                       shiftName: shifts.shifts.first { $0.id == t.shiftId }?.name ?? "班次",
+                                       targetOrders: shifts.shifts.first { $0.id == t.shiftId }?.targetOrders ?? 0,
+                                       startMinutes: t.minutes,
+                                       startOrders: t.orders) { m, o in
+                          shifts.update(dayId: t.dayId, shiftId: t.shiftId, minutes: m, orders: o)
+                      }
+                  }
               }
 
               private var summaryCard: some View {
@@ -9672,12 +10059,13 @@ jobs:
                   let mins = last7.reduce(0) { $0 + $1.totalMinutes }
                   let orders = last7.reduce(0) { $0 + $1.totalOrders }
                   let money = last7.reduce(0) { $0 + $1.earned }
+                  let active = last7.filter { $0.totalMinutes > 0 || $0.totalOrders > 0 }.count
                   return DidaCard {
                       VStack(alignment: .leading, spacing: 12) {
                           HStack(spacing: 6) {
                               CardTitle(text: "最近 7 天")
                               Spacer(minLength: 0)
-                              Text(String(last7.count) + " 天有记录")
+                              Text(String(active) + " 天有记录")
                                   .font(.system(size: 10))
                                   .foregroundStyle(Color(white: 0.6))
                           }
@@ -9707,6 +10095,8 @@ jobs:
 
               private func dayCard(_ d: DayRecord) -> some View {
                   let open = expanded.contains(d.id)
+                  let editable = shifts.canEdit(d.id)
+                  let empty = d.totalMinutes == 0 && d.totalOrders == 0
                   return DidaCard {
                       VStack(alignment: .leading, spacing: 10) {
                           Button {
@@ -9715,7 +10105,7 @@ jobs:
                               HStack(spacing: 8) {
                                   Text(dayText(d.id))
                                       .font(.system(size: 14, weight: .bold))
-                                      .foregroundStyle(didaInk)
+                                      .foregroundStyle(empty ? Color(white: 0.55) : didaInk)
                                   if d.id == shifts.todayRecord.id {
                                       Text("今天")
                                           .font(.system(size: 9.5, weight: .bold))
@@ -9725,11 +10115,17 @@ jobs:
                                           .background(didaYellow, in: Capsule())
                                   }
                                   Spacer(minLength: 0)
-                                  Text(hhmm(d.totalMinutes) + " · " + String(d.totalOrders) + " 单 · ¥"
-                                       + String(format: "%.0f", d.earned))
-                                      .font(.system(size: 10.5, weight: .semibold))
-                                      .foregroundStyle(Color(white: 0.5))
-                                      .lineLimit(1)
+                                  if empty {
+                                      Text(editable ? "空 · 点开补" : "没跑")
+                                          .font(.system(size: 10.5, weight: .semibold))
+                                          .foregroundStyle(Color(white: 0.62))
+                                  } else {
+                                      Text(hhmm(d.totalMinutes) + " · " + String(d.totalOrders) + " 单 · ¥"
+                                           + String(format: "%.0f", d.earned))
+                                          .font(.system(size: 10.5, weight: .semibold))
+                                          .foregroundStyle(Color(white: 0.5))
+                                          .lineLimit(1)
+                                  }
                                   Image(systemName: open ? "chevron.up" : "chevron.down")
                                       .font(.system(size: 9, weight: .bold))
                                       .foregroundStyle(Color(white: 0.65))
@@ -9738,16 +10134,21 @@ jobs:
                           }
                           .buttonStyle(.plain)
 
-                          if open {
+                          if open || empty {
                               ForEach(shifts.shifts) { s in
-                                  shiftLine(d, s)
+                                  shiftLine(d, s, editable: editable)
+                              }
+                              if !editable {
+                                  Text("超过 7 天了，只留看不改。")
+                                      .font(.system(size: 10))
+                                      .foregroundStyle(Color(white: 0.6))
                               }
                           }
                       }
                   }
               }
 
-              private func shiftLine(_ d: DayRecord, _ s: Shift) -> some View {
+              private func shiftLine(_ d: DayRecord, _ s: Shift, editable: Bool) -> some View {
                   let m = d.minutesOf(s.id)
                   let o = d.ordersOf(s.id)
                   let mRatio = min(1, Double(m) / Double(max(1, s.targetMinutes)))
@@ -9766,6 +10167,18 @@ jobs:
                           Text((mOk ? "✓ " : "") + hhmm(m) + " · " + String(o) + "/" + String(s.targetOrders) + " 单")
                               .font(.system(size: 10, weight: .semibold))
                               .foregroundStyle(mOk && oOk ? Color.green : Color(white: 0.5))
+                          if editable {
+                              Button {
+                                  editing = EditTarget(dayId: d.id, shiftId: s.id, minutes: m, orders: o)
+                              } label: {
+                                  Image(systemName: "square.and.pencil")
+                                      .font(.system(size: 11, weight: .bold))
+                                      .foregroundStyle(Color(white: 0.4))
+                                      .padding(6)
+                                      .background(Color(white: 0.94), in: Circle())
+                              }
+                              .buttonStyle(.plain)
+                          }
                       }
                       BarLine(ratio: mRatio, color: mOk ? .green : Color(white: 0.35))
                       BarLine(ratio: oRatio, color: oOk ? .orange : Color(white: 0.8))
@@ -9774,9 +10187,7 @@ jobs:
               }
 
               private func dayText(_ id: String) -> String {
-                  let f = DateFormatter()
-                  f.dateFormat = "yyyy-MM-dd"
-                  guard let d = f.date(from: id) else { return id }
+                  guard let d = ShiftStore.parseDay(id) else { return id }
                   let g = DateFormatter()
                   g.locale = Locale(identifier: "zh_CN")
                   g.dateFormat = "M月d日 EEE"
@@ -9787,6 +10198,163 @@ jobs:
                   let h = minutes / 60
                   let m = minutes % 60
                   return String(h) + "时" + String(m) + "分"
+              }
+          }
+
+          // MARK: - 改一个班次
+
+          struct ShiftEditorSheet: View {
+              let dayId: String
+              let shiftId: String
+              let shiftName: String
+              let targetOrders: Int
+              let startMinutes: Int
+              let startOrders: Int
+              let onSave: (Int, Int) -> Void
+
+              @Environment(\.dismiss) private var dismiss
+              @State private var hourText: String = ""
+              @State private var minuteText: String = ""
+              @State private var orderText: String = ""
+
+              private var totalMinutes: Int {
+                  let h = Int(hourText) ?? 0
+                  let m = Int(minuteText) ?? 0
+                  let v = h * 60 + max(0, min(59, m))
+                  return max(0, min(24 * 60, v))
+              }
+
+              private var totalOrders: Int { max(0, Int(orderText) ?? 0) }
+
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(spacing: 14) {
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 10) {
+                                      Text(shiftName + " · " + dayText)
+                                          .font(.system(size: 15, weight: .bold))
+                                          .foregroundStyle(didaInk)
+                                      Text("改完按「保存」，这一天会重新合计。")
+                                          .font(.system(size: 10.5))
+                                          .foregroundStyle(Color(white: 0.55))
+                                  }
+                              }
+
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 10) {
+                                      CardTitle(text: "在线多久")
+                                      HStack(spacing: 6) {
+                                          field($hourText, unit: "时")
+                                          field($minuteText, unit: "分")
+                                      }
+                                      Text("合计 " + String(totalMinutes / 60) + " 时 " + String(totalMinutes % 60) + " 分")
+                                          .font(.system(size: 10))
+                                          .foregroundStyle(Color(white: 0.55))
+                                      chips([30, 60, 90, 120, 150, 180]) { v in
+                                          hourText = String(v / 60)
+                                          minuteText = String(v % 60)
+                                      }
+                                  }
+                              }
+
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 10) {
+                                      CardTitle(text: "跑了多少单")
+                                      HStack(spacing: 8) {
+                                          field($orderText, unit: "单")
+                                          Text("/ 目标 " + String(targetOrders) + " 单")
+                                              .font(.system(size: 10.5))
+                                              .foregroundStyle(Color(white: 0.55))
+                                      }
+                                      chips([1, 3, 5, 7, 9, 12]) { v in
+                                          orderText = String(v)
+                                      }
+                                  }
+                              }
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 8)
+                          .padding(.bottom, 20)
+                      }
+                      .background(Color.white)
+                      .navigationTitle("改这一班")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("取消") { dismiss() }
+                          }
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("保存") {
+                                  onSave(totalMinutes, totalOrders)
+                                  dismiss()
+                              }
+                              .fontWeight(.bold)
+                          }
+                          ToolbarItemGroup(placement: .keyboard) {
+                              Spacer()
+                              Button("完成") { hideKeyboard() }
+                          }
+                      }
+                  }
+                  .onAppear {
+                      hourText = String(startMinutes / 60)
+                      minuteText = String(startMinutes % 60)
+                      orderText = String(startOrders)
+                  }
+              }
+
+              private func field(_ text: Binding<String>, unit: String) -> some View {
+                  HStack(spacing: 4) {
+                      TextField("0", text: text)
+                          .keyboardType(.numberPad)
+                          .onChange(of: text.wrappedValue) { newValue in
+                              let clean = newValue.filter { $0.isNumber }
+                              if clean != newValue { text.wrappedValue = clean }
+                          }
+                          .multilineTextAlignment(.center)
+                          .font(.system(size: 22, weight: .heavy))
+                          .frame(width: 62)
+                      Text(unit)
+                          .font(.system(size: 12, weight: .bold))
+                          .foregroundStyle(Color(white: 0.45))
+                  }
+                  .padding(.vertical, 8)
+                  .padding(.horizontal, 10)
+                  .background(Color(white: 0.94), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+              }
+
+              private func chips(_ values: [Int], tap: @escaping (Int) -> Void) -> some View {
+                  ScrollView(.horizontal, showsIndicators: false) {
+                      HStack(spacing: 6) {
+                          ForEach(values, id: \.self) { v in
+                              Button {
+                                  tap(v)
+                              } label: {
+                                  Text(String(v))
+                                      .font(.system(size: 12, weight: .semibold))
+                                      .foregroundStyle(Color(white: 0.3))
+                                      .padding(.horizontal, 11)
+                                      .padding(.vertical, 6)
+                                      .background(Color(white: 0.95), in: Capsule())
+                              }
+                              .buttonStyle(.plain)
+                          }
+                      }
+                  }
+              }
+
+              private var dayText: String {
+                  guard let d = ShiftStore.parseDay(dayId) else { return dayId }
+                  let g = DateFormatter()
+                  g.locale = Locale(identifier: "zh_CN")
+                  g.dateFormat = "M月d日"
+                  return g.string(from: d)
+              }
+
+              private func hideKeyboard() {
+                  UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                  to: nil, from: nil, for: nil)
               }
           }
           SWIFT_V
