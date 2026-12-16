@@ -4077,6 +4077,8 @@ jobs:
               var orders: [String: Int]
               var earned: Double
               var totalOrders: Int
+              var clockIn: String?
+              var clockOut: String?
 
               var totalMinutes: Int { minutes.values.reduce(0, +) }
 
@@ -4144,6 +4146,55 @@ jobs:
                   return list
               }
 
+              // MARK: - 打卡（签到 / 签退）
+
+              private var dayDash: String { Self.dash(dayKey) }
+
+              func clockInDate() -> Date? {
+                  UserDefaults.standard.object(forKey: "clock.in." + dayDash) as? Date
+              }
+
+              func clockOutDate() -> Date? {
+                  UserDefaults.standard.object(forKey: "clock.out." + dayDash) as? Date
+              }
+
+              func markClockIn(_ d: Date = Date()) {
+                  let ud = UserDefaults.standard
+                  if ud.object(forKey: "clock.in." + dayDash) == nil {
+                      ud.set(d, forKey: "clock.in." + dayDash)
+                  }
+                  ud.removeObject(forKey: "clock.out." + dayDash)
+                  objectWillChange.send()
+              }
+
+              func markClockOut(_ d: Date = Date()) {
+                  UserDefaults.standard.set(d, forKey: "clock.out." + dayDash)
+                  objectWillChange.send()
+              }
+
+              /// 今天已在线多久（签到中按现在算，已签退按签退时间算）
+              var workedMinutesToday: Int {
+                  guard let start = clockInDate() else { return 0 }
+                  let end = clockOutDate() ?? Date()
+                  return max(0, Int(end.timeIntervalSince(start) / 60))
+              }
+
+              func clockInText() -> String? {
+                  guard let d = clockInDate() else { return nil }
+                  return Self.hm(d)
+              }
+
+              func clockOutText() -> String? {
+                  guard let d = clockOutDate() else { return nil }
+                  return Self.hm(d)
+              }
+
+              static func hm(_ d: Date) -> String {
+                  let f = DateFormatter()
+                  f.dateFormat = "HH:mm"
+                  return f.string(from: d)
+              }
+
               /// 远程配置写完目标后刷新一次
               func refreshTargets() {
                   shifts = Self.makeShifts()
@@ -4200,7 +4251,8 @@ jobs:
                   let done = o.values.reduce(0, +)
                   guard done > 0 || m.values.reduce(0, +) > 0 else { return }
                   let rec = DayRecord(id: Self.dash(dayKey), minutes: m, orders: o,
-                                      earned: earned, totalOrders: done)
+                                      earned: earned, totalOrders: done,
+                                      clockIn: clockInText(), clockOut: clockOutText())
                   var list = history.filter { $0.id != rec.id }
                   list.append(rec)
                   list.sort { $0.id > $1.id }
@@ -4235,7 +4287,8 @@ jobs:
                       m[s.id] = minutes[s.id, default: 0]
                   }
                   return DayRecord(id: Self.dash(dayKey), minutes: m, orders: o,
-                                   earned: todayEarned, totalOrders: o.values.reduce(0, +))
+                                   earned: todayEarned, totalOrders: o.values.reduce(0, +),
+                                   clockIn: clockInText(), clockOut: clockOutText())
               }
 
               func reload() {
@@ -4577,6 +4630,11 @@ jobs:
                                           .background(didaYellow, in: Capsule())
                                   }
                                   Spacer(minLength: 0)
+                                  if let ci = d.clockIn, !empty {
+                                      Text(ci + (d.clockOut.map { "–" + $0 } ?? "–"))
+                                          .font(.system(size: 9.5, weight: .semibold))
+                                          .foregroundStyle(Color(white: 0.55))
+                                  }
                                   if empty {
                                       Text(editable ? "空 · 点开补" : "没跑")
                                           .font(.system(size: 10.5, weight: .semibold))
@@ -5201,7 +5259,7 @@ jobs:
                               if ConfigCenter.flag("cfg.showShift") { shiftCard }
                               if ConfigCenter.flag("cfg.showPlan") { planCard }
                               if ConfigCenter.flag("cfg.showOrder") { orderCard }
-                              startCard
+                              clockCard
                               if ConfigCenter.flag("cfg.showPrice") { priceCard }
                               if ConfigCenter.flag("cfg.showStatus") { statusCard }
                               Text("只存这台手机上，不上传。")
@@ -5261,7 +5319,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v11.7 · 本地版")
+                          Text("v11.8 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -5532,38 +5590,85 @@ jobs:
               private var priceOptions: [Double] { [2.5, 3.0, 3.5, 4.0, 5.0] }
 
 
-              private var startCard: some View {
-                  VStack(spacing: 8) {
-                      Button {
-                          if isWorking {
-                              Task { await manager.stop() }
-                              showTotalSheet = true
-                          } else {
-                              Task {
-                                  await manager.start(basePrice: basePrice,
-                                                      ordersPerHour: ordersPerHour,
-                                                      targetIncome: targetIncome,
-                                                      orders: manager.orders)
-                              }
+              private var clockCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 12) {
+                          HStack(spacing: 6) {
+                              CardTitle(text: "打卡")
+                              Spacer(minLength: 0)
+                              Text(clockStateText)
+                                  .font(.system(size: 10))
+                                  .foregroundStyle(Color(white: 0.55))
                           }
-                      } label: {
-                          Text(isWorking ? "下班 · 收起灵动岛" : "上班 · 开灵动岛")
-                              .font(.system(size: 16, weight: .black))
-                              .foregroundStyle(Color.white)
-                              .frame(maxWidth: .infinity)
-                              .padding(.vertical, 15)
-                              .background(
-                                  (isWorking ? Color(white: 0.55) : Color.orange),
-                                  in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-                              )
+
+                          HStack(spacing: 8) {
+                              clockStat("签到", shifts.clockInText() ?? "--:--")
+                              clockStat("签退", shifts.clockOutText() ?? "--:--")
+                              clockStat("在线", shifts.clockInDate() == nil ? "--" : shifts.timeText(shifts.workedMinutesToday))
+                          }
+
+                          Button {
+                              toggleClock()
+                          } label: {
+                              Text(isWorking ? "签退 · 收起灵动岛并结今天" : "签到 · 开灵动岛")
+                                  .font(.system(size: 16, weight: .black))
+                                  .foregroundStyle(Color.white)
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 15)
+                                  .background(
+                                      (isWorking ? Color(white: 0.55) : Color.orange),
+                                      in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                  )
+                          }
+                          .buttonStyle(.plain)
+
+                          Text(isWorking
+                               ? "签到时间已记下，签退时自动弹结算，填今天一共多少钱。"
+                               : "签到就开始算时长和收入，关掉 App 再打开也不用重新签到。")
+                              .font(.system(size: 11))
+                              .foregroundStyle(Color(white: 0.5))
                       }
-                      .buttonStyle(.plain)
-                      Text(isWorking
-                           ? "下班后会直接问今天一共多少钱，填一次就够。单次最长 8 小时。"
-                           : "上班后灵动岛显示当前应收入，接到单点岛上的按钮就能入账。")
-                          .font(.system(size: 11))
-                          .foregroundStyle(Color(white: 0.5))
-                          .multilineTextAlignment(.center)
+                  }
+              }
+
+              private var clockStateText: String {
+                  if isWorking { return "签到中" }
+                  if shifts.clockOutDate() != nil { return "今天已签退" }
+                  if shifts.clockInDate() != nil { return "已签到 · 未签退" }
+                  return "今天还没签到"
+              }
+
+              private func clockStat(_ title: String, _ value: String) -> some View {
+                  VStack(alignment: .leading, spacing: 3) {
+                      Text(title)
+                          .font(.system(size: 10))
+                          .foregroundStyle(Color(white: 0.55))
+                      Text(value)
+                          .font(.system(size: 17, weight: .heavy))
+                          .monospacedDigit()
+                          .foregroundStyle(didaInk)
+                          .lineLimit(1)
+                          .minimumScaleFactor(0.7)
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+                  .padding(.vertical, 9)
+                  .padding(.horizontal, 11)
+                  .background(Color(white: 0.96), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+              }
+
+              private func toggleClock() {
+                  if isWorking {
+                      shifts.markClockOut()
+                      Task { await manager.stop() }
+                      showTotalSheet = true
+                  } else {
+                      shifts.markClockIn()
+                      Task {
+                          await manager.start(basePrice: basePrice,
+                                              ordersPerHour: ordersPerHour,
+                                              targetIncome: targetIncome,
+                                              orders: manager.orders)
+                      }
                   }
               }
 
