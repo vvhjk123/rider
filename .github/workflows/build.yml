@@ -288,6 +288,10 @@ jobs:
                   ud.removeObject(forKey: "todaySettled")
                   accumSeconds = 0
                   dayBase = 0
+                  // 昨天忘了签退：今天从头算，别把昨天的时长拖进来
+                  if isRunning { startDate = Date() }
+                  ud.set(false, forKey: "run.active")
+                  ud.removeObject(forKey: "run.startAt")
                   ud.set(0.0, forKey: "run.accumSeconds")
                   ud.set(0.0, forKey: "run.dayBase")
                   ud.removeObject(forKey: "run.accumDay")
@@ -469,6 +473,21 @@ jobs:
                       isRunning = false
                       lastError = "恢复实时活动失败：" + String(describing: error)
                   }
+              }
+
+              /// 记录页里手动改今天的实收：直接顶掉，不跟之前的推算相加
+              func adoptDayTotal(_ total: Double) {
+                  guard total > 0 else { return }
+                  dayBase = total
+                  UserDefaults.standard.set(total, forKey: "run.dayBase")
+                  earned = recalc()
+                  Task { await push() }
+              }
+
+              /// 打开 App 时按盘上的数对齐一次（没上班也要显示今天已经确定的钱）
+              func syncToday() {
+                  rolloverIfNeeded()
+                  earned = recalc()
               }
 
               /// 打开 App 时立刻对齐一次
@@ -4174,6 +4193,9 @@ jobs:
 
               static let shared = ShiftStore()
 
+              /// 每 20 秒跳一下，让「在线多长时间」这类按时间算的数字能自己走
+              @Published private(set) var pulse: Date = Date()
+
               @Published private(set) var shifts: [Shift] = [
                   Shift(id: "noon", name: "午高峰", start: 10 * 60 + 30, end: 13 * 60 + 30,
                         targetMinutes: 150, targetOrders: 17),
@@ -4242,11 +4264,14 @@ jobs:
               }
 
               func markClockIn(_ d: Date = Date()) {
+                  // 已经在签到状态就别重记，否则会把这一段已经跑的时间清掉
+                  if clockSegmentIn() != nil, clockOutDate() == nil { return }
                   let ud = UserDefaults.standard
                   if ud.object(forKey: clockKey("clock.first")) == nil {
                       ud.set(d, forKey: clockKey("clock.first"))
                   }
                   ud.set(d, forKey: clockKey("clock.in"))
+                  lastTick = d
                   ud.removeObject(forKey: clockKey("clock.out"))
                   objectWillChange.send()
               }
@@ -4399,6 +4424,7 @@ jobs:
                       todayEarned = 0
                       UserDefaults.standard.set(0.0, forKey: "shift.today.earned")
                       reload()
+                      pulse = now
                       return
                   }
                   if abs(earnedNow - todayEarned) > 0.01 {
@@ -4421,6 +4447,7 @@ jobs:
                   }
 
                   lastTick = now
+                  pulse = now
               }
 
               func currentShiftId() -> String? {
@@ -4480,6 +4507,10 @@ jobs:
                       for s in shifts {
                           bump(s.id, "minutes", max(0, m[s.id, default: 0]))
                           bump(s.id, "orders", max(0, o[s.id, default: 0]))
+                      }
+                      if earned > 0 {
+                          todayEarned = earned
+                          UserDefaults.standard.set(earned, forKey: "shift.today.earned")
                       }
                       return
                   }
@@ -5137,6 +5168,12 @@ jobs:
                   }
                   let e = Double(earnedText) ?? record.earned
                   shifts.updateDay(dayId: dayId, minutes: ms, orders: os, earned: e)
+                  // 改的是今天：把首页那张卡的金额也一起顶掉
+                  if shifts.isToday(dayId), e > 0 {
+                      Task { @MainActor in
+                          LiveActivityManager.shared.adoptDayTotal(e)
+                      }
+                  }
                   dismiss()
               }
 
@@ -5200,12 +5237,28 @@ jobs:
                   return list
               }
 
+              /// 从 offset 天前往前数 range 个日历天（跑没跑都算一天）
+              private func daySet(from offset: Int) -> Set<String> {
+                  var set = Set<String>()
+                  let cal = Calendar.current
+                  let f = DateFormatter()
+                  f.dateFormat = "yyyy-MM-dd"
+                  let base = Date()
+                  for i in offset..<(offset + range) {
+                      guard let d = cal.date(byAdding: .day, value: -i, to: base) else { continue }
+                      set.insert(f.string(from: d))
+                  }
+                  return set
+              }
+
               private var days: [DayRecord] {
-                  Array(allDays.prefix(range))
+                  let set = daySet(from: 0)
+                  return allDays.filter { set.contains($0.id) }
               }
 
               private var prevDays: [DayRecord] {
-                  Array(allDays.dropFirst(range).prefix(range))
+                  let set = daySet(from: range)
+                  return allDays.filter { set.contains($0.id) }
               }
 
               private var totalEarned: Double { days.reduce(0) { $0 + $1.earned } }
@@ -5620,7 +5673,7 @@ jobs:
                       .toolbar(.hidden, for: .navigationBar)
                       .onAppear {
                           ConfigCenter.shared.syncIfStale()
-                          manager.rolloverIfNeeded()
+                          manager.syncToday()
                           Task { await manager.restoreIfRunning() }
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
                       }
@@ -5656,15 +5709,17 @@ jobs:
                   if manager.settledTotal != nil {
                       return "今天已按这个数结算 · " + String(manager.orders) + " 单"
                   }
-                  let booked = String(format: "%.2f", manager.booked)
+                  let n = manager.orders
+                  let avg = n > 0 ? manager.earned / Double(n) : manager.unitPrice()
                   let mins = manager.totalOnlineSeconds / 60
-                  return "已入账 ¥" + booked + " · 今日 " + String(manager.orders) + " 单　累计在线 " + shifts.timeText(mins)
+                  return "今日 " + String(n) + " 单 · 均价 ¥" + String(format: "%.2f", avg)
+                      + "　累计在线 " + shifts.timeText(mins)
               }
 
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v12.1 · 本地版")
+                          Text("v12.2 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -5985,6 +6040,7 @@ jobs:
               }
 
               private var clockStateText: String {
+                  _ = shifts.pulse
                   let acc = shifts.workedMinutesToday > 0 ? " · 今天已在线 " + shifts.timeText(shifts.workedMinutesToday) : ""
                   if isWorking { return "签到中" + acc }
                   if shifts.clockOutDate() != nil { return "休息中" + acc }
