@@ -1,0 +1,2436 @@
+name: Build Admin APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: write sources
+        run: |
+          mkdir -p  app app/src/main app/src/main/java/com/example/didaadmin app/src/main/res/values
+          cat > settings.gradle <<'A_SETTINGS'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "DidaAdmin"
+          include ':app'
+          A_SETTINGS
+          cat > build.gradle <<'A_ROOT'
+          buildscript {
+              repositories { google(); mavenCentral() }
+              dependencies {
+                  classpath 'com.android.tools.build:gradle:8.1.4'
+                  classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.10'
+              }
+          }
+          A_ROOT
+          cat > gradle.properties <<'A_PROPS'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          android.nonTransitiveRClass=true
+          A_PROPS
+          cat > app/build.gradle <<'A_APP'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.example.didaadmin'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId "com.example.didaadmin"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 14
+                  versionName "2.3"
+              }
+
+              buildTypes {
+                  release { minifyEnabled false }
+                  debug { }
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+              buildFeatures { compose true }
+              composeOptions { kotlinCompilerExtensionVersion '1.5.3' }
+              packagingOptions { resources.excludes += '/META-INF/{AL2.0,LGPL2.1}' }
+          }
+
+          dependencies {
+              implementation platform('androidx.compose:compose-bom:2023.10.01')
+              implementation 'androidx.compose.ui:ui'
+              implementation 'androidx.compose.foundation:foundation'
+              implementation 'androidx.compose.material3:material3'
+              implementation 'androidx.compose.material:material-icons-extended'
+              implementation 'androidx.activity:activity-compose:1.8.0'
+              implementation 'androidx.core:core-ktx:1.12.0'
+              implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.6.2'
+          }
+          A_APP
+          cat > app/src/main/AndroidManifest.xml <<'A_MANIFEST'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+              <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS"
+                  tools:ignore="ProtectedPermissions" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+                  tools:ignore="QueryAllPackagesPermission" />
+
+              <application
+                  android:allowBackup="true"
+                  android:label="滴答站长"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.DidaAdmin">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".AdminService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+              </application>
+          </manifest>
+          A_MANIFEST
+          cat > app/src/main/res/values/themes.xml <<'A_THEMES'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.DidaAdmin" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:statusBarColor">#0B0B0D</item>
+                  <item name="android:navigationBarColor">#0B0B0D</item>
+                  <item name="android:windowBackground">#0B0B0D</item>
+              </style>
+          </resources>
+          A_THEMES
+          cat > app/src/main/java/com/example/didaadmin/Settings.kt <<'K_SETTINGS'
+          package com.example.didaadmin
+
+          import android.content.Context
+
+          /** 全部有默认值：装上不填任何东西就能连。token 只用于批请假 */
+          object Settings {
+              private const val SP = "dida_admin"
+              const val DEFAULT_REPO = "vvhjk123/rider"
+
+              var token: String = ""
+              var repo: String = DEFAULT_REPO
+              var auto: Boolean = true
+              /** 本机监测上报用的名字 */
+              var name: String = ""
+
+              private var ctx: Context? = null
+
+              fun load(c: Context) {
+                  ctx = c.applicationContext
+                  val sp = ctx!!.getSharedPreferences(SP, Context.MODE_PRIVATE)
+                  token = sp.getString("token", "") ?: ""
+                  repo = sp.getString("repo", DEFAULT_REPO) ?: DEFAULT_REPO
+                  auto = sp.getBoolean("auto", true)
+                  name = sp.getString("name", "") ?: ""
+                  if (name.isEmpty()) name = android.os.Build.MODEL.replace(" ", "")
+                  val saved = sp.getString("names", "") ?: ""
+                  val list = saved.split("\n").filter { it.endsWith(".json") }
+                  if (list.isNotEmpty()) Api.names = list.toMutableList()
+                  Api.token = token
+                  Api.repo = repo
+              }
+
+              /** 文件名列表落盘，下次冷启动直接能用 */
+              fun persistNames(list: List<String>) {
+                  val c = ctx ?: return
+                  c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit()
+                      .putString("names", list.joinToString("\n")).apply()
+              }
+
+              fun setAuto(c: Context, v: Boolean) {
+                  auto = v
+                  c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit().putBoolean("auto", v).apply()
+              }
+
+              fun saveName(c: Context, v: String) {
+                  name = v.trim().ifEmpty { android.os.Build.MODEL.replace(" ", "") }
+                  c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit().putString("name", name).apply()
+              }
+
+              fun saveToken(c: Context, t: String) {
+                  token = t.trim()
+                  Api.token = token
+                  c.getSharedPreferences(SP, Context.MODE_PRIVATE).edit().putString("token", token).apply()
+              }
+          }
+          K_SETTINGS
+          cat > app/src/main/java/com/example/didaadmin/Api.kt <<'K_API'
+          package com.example.didaadmin
+
+          import android.util.Base64
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.async
+          import kotlinx.coroutines.awaitAll
+          import kotlinx.coroutines.coroutineScope
+          import kotlinx.coroutines.withContext
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.BufferedReader
+          import java.io.InputStreamReader
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          data class Stop(val lat: Double, val lon: Double, val start: Long, val end: Long) {
+              val minutes: Int get() = (((end - start) / 60).toInt()).coerceAtLeast(1)
+          }
+
+          data class Rider(
+              val file: String,
+              val name: String,
+              val orders: Int,
+              val earned: Double,
+              val booked: Double,
+              val target: Double,
+              val running: Boolean,
+              val onlineSeconds: Int,
+              val updatedAt: Long,
+              val distance: Int,
+              val stops: List<Stop>,
+              val points: List<Pair<Double, Double>>,
+              val leaveStatus: String,
+              val leaveNote: String,
+              val leaveReason: String
+          ) {
+              val progress: Float get() = if (target <= 0) 0f else (earned / target).toFloat().coerceIn(0f, 1f)
+              val reached: Boolean get() = earned >= target
+              val perOrder: Double get() = if (orders > 0) earned / orders else 0.0
+              val km: Double get() = distance / 1000.0
+          }
+
+          /**
+           * 读数据不需要任何配置：仓库写死 vvhjk123/rider，公开仓库匿名可读。
+           * 文件名列表走 api.github.com（匿名限额够用，5 分钟才问一次），
+           * 内容走 raw.githubusercontent（不限流、没缓存），不通再退到 jsDelivr。
+           * token 只在"批请假"这种写操作时才需要。
+           */
+
+          data class ShareEvent(val t: Long, val title: String, val detail: String)
+
+          data class ShareDevice(
+              val name: String,
+              val role: String,
+              val lat: Double,
+              val lon: Double,
+              val place: String,
+              val updatedAt: Long,
+              val using: Boolean,
+              val currentApp: String,
+              val events: List<ShareEvent>
+          )
+
+          object Api {
+
+              var token: String = ""
+              var repo: String = "vvhjk123/rider"
+
+              /** riders/ 下的文件名缓存，冷启动也用上次的，不怕列表接口被限流 */
+              var names: MutableList<String> = mutableListOf()
+              private var listAt: Long = 0L
+              /** riders/ 这个目录还不存在（骑手一次都没上报过）——这算连上了，只是没人 */
+              var dirMissing: Boolean = false
+
+              private const val BRANCH = "main"
+
+              private fun http(url: String, method: String = "GET", auth: Boolean = false): HttpURLConnection {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.requestMethod = method
+                  c.connectTimeout = 8000
+                  c.readTimeout = 12000
+                  c.instanceFollowRedirects = true
+                  if (auth && token.isNotEmpty()) c.setRequestProperty("Authorization", "Bearer $token")
+                  c.setRequestProperty("Accept", "application/vnd.github+json")
+                  c.setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                  c.setRequestProperty("User-Agent", "DidaAdmin")
+                  return c
+              }
+
+              private fun body(c: HttpURLConnection): String {
+                  val s = if (c.responseCode in 200..299) c.inputStream else c.errorStream
+                  return if (s == null) "" else BufferedReader(InputStreamReader(s)).use { it.readText() }
+              }
+
+              /** 只刷文件名，5 分钟内不重复请求；失败就沿用旧缓存 */
+              private fun refreshNames() {
+                  val now = System.currentTimeMillis()
+                  if (now - listAt < 5 * 60 * 1000L) return
+                  try {
+                      val c = http("https://api.github.com/repos/$repo/contents/riders", auth = true)
+                      val text = body(c)
+                      if (c.responseCode == 404) {
+                          dirMissing = true
+                          listAt = now
+                          return
+                      }
+                      if (c.responseCode in 200..299) {
+                          val arr = JSONArray(text)
+                          val list = mutableListOf<String>()
+                          for (i in 0 until arr.length()) {
+                              val n = arr.optJSONObject(i)?.optString("name") ?: ""
+                              if (n.endsWith(".json")) list.add(n)
+                          }
+                          dirMissing = list.isEmpty()
+                          names = list
+                          listAt = now
+                          if (list.isNotEmpty()) Settings.persistNames(list)
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              /** 列表接口被限流（匿名 60 次/小时）时，直接扒 GitHub 的目录页 */
+              private fun listFromHtml(): List<String> {
+                  try {
+                      val c = http("https://github.com/$repo/tree/$BRANCH/riders")
+                      val t = body(c)
+                      if (c.responseCode == 404) {
+                          dirMissing = true
+                          return emptyList()
+                      }
+                      if (c.responseCode !in 200..299) return emptyList()
+                      val re = Regex("\"name\":\"([^\"]{1,80}?\\.json)\"")
+                      return re.findAll(t).map { it.groupValues[1] }.distinct().toList()
+                  } catch (_: Exception) {
+                      return emptyList()
+                  }
+              }
+
+              /** 单个骑手文件：raw → jsDelivr → 带 token 的 API，三路兜底 */
+              private fun fetchFile(file: String): String? {
+                  val urls = listOf(
+                      "https://raw.githubusercontent.com/$repo/$BRANCH/riders/$file",
+                      "https://cdn.jsdelivr.net/gh/$repo@$BRANCH/riders/$file"
+                  )
+                  for (u in urls) {
+                      try {
+                          val c = http(u)
+                          val t = body(c)
+                          if (c.responseCode in 200..299 && t.trimStart().startsWith("{")) return t
+                      } catch (_: Exception) {
+                      }
+                  }
+                  if (token.isNotEmpty()) {
+                      try {
+                          val c = http("https://api.github.com/repos/$repo/contents/riders/$file", auth = true)
+                          val t = body(c)
+                          if (c.responseCode in 200..299) {
+                              val content = JSONObject(t).optString("content").replace("\n", "")
+                              val raw = String(Base64.decode(content, Base64.DEFAULT))
+                              if (raw.trimStart().startsWith("{")) return raw
+                          }
+                      } catch (_: Exception) {
+                      }
+                  }
+                  return null
+              }
+
+              /** 并发拉所有人，一个失败不影响别人 */
+              suspend fun listRiders(): List<Rider> = withContext(Dispatchers.IO) {
+                  refreshNames()
+                  if (names.isEmpty()) {
+                      val fromHtml = listFromHtml()
+                      if (fromHtml.isNotEmpty()) {
+                          names = fromHtml.toMutableList()
+                          Settings.persistNames(fromHtml)
+                      }
+                  }
+                  val files = names.toList()
+                  if (files.isEmpty()) {
+                      if (dirMissing) return@withContext emptyList()
+                      throw Exception("连不上 GitHub，稍后自动重试")
+                  }
+                  val list = coroutineScope {
+                      files.take(50).map { f ->
+                          async(Dispatchers.IO) {
+                              val t = fetchFile(f)
+                              if (t == null) null else try {
+                                  parse(f, JSONObject(t))
+                              } catch (_: Exception) {
+                                  null
+                              }
+                          }
+                      }.awaitAll()
+                  }.filterNotNull()
+                  if (list.isEmpty()) throw Exception("网络被拦了，读不到 riders 里的文件")
+                  list.sortedByDescending { it.earned }
+              }
+
+              private fun parse(file: String, j: JSONObject): Rider {
+                  val stops = mutableListOf<Stop>()
+                  j.optJSONArray("stops")?.let { a ->
+                      for (i in 0 until a.length()) {
+                          val o = a.optJSONObject(i) ?: continue
+                          stops.add(Stop(o.optDouble("lat"), o.optDouble("lon"), o.optLong("start"), o.optLong("end")))
+                      }
+                  }
+                  val pts = mutableListOf<Pair<Double, Double>>()
+                  j.optJSONArray("points")?.let { a ->
+                      for (i in 0 until a.length()) {
+                          val p = a.optJSONArray(i) ?: continue
+                          if (p.length() >= 2) pts.add(Pair(p.getDouble(0), p.getDouble(1)))
+                      }
+                  }
+                  val leave = j.optJSONObject("leave")
+                  return Rider(
+                      file = file,
+                      name = j.optString("name", file.removeSuffix(".json")),
+                      orders = j.optInt("todayOrders", 0),
+                      earned = j.optDouble("earned", 0.0),
+                      booked = j.optDouble("booked", 0.0),
+                      target = j.optDouble("target", 180.0),
+                      running = j.optBoolean("running", false),
+                      onlineSeconds = j.optInt("onlineSeconds", 0),
+                      updatedAt = j.optLong("updatedAt", 0L),
+                      distance = j.optInt("distance", 0),
+                      stops = stops,
+                      points = pts,
+                      leaveStatus = leave?.optString("status", "") ?: "",
+                      leaveNote = leave?.optString("note", "") ?: "",
+                      leaveReason = leave?.optString("reason", "") ?: ""
+                  )
+              }
+
+              /** 把自己的位置 / 报备事件写进 share/<设备名>.json */
+              suspend fun uploadShare(): String = withContext(Dispatchers.IO) {
+                  if (token.isEmpty()) return@withContext ""
+                  val nm = Settings.name.ifEmpty { "安卓" }
+                  val path = "share/" + java.net.URLEncoder.encode(nm, "UTF-8").replace("+", "%20") + ".json"
+                  val url = "https://api.github.com/repos/$repo/contents/$path"
+                  var sha = ""
+                  try {
+                      val gc = http(url, auth = true)
+                      val t = body(gc)
+                      if (gc.responseCode == 200) sha = JSONObject(t).optString("sha")
+                  } catch (_: Exception) {
+                  }
+                  val payload = JSONObject()
+                  payload.put("message", "位置报备：" + nm)
+                  payload.put("content", Base64.encodeToString(Share.toJson().toString(2).toByteArray(), Base64.NO_WRAP))
+                  if (sha.isNotEmpty()) payload.put("sha", sha)
+                  try {
+                      val pc = http(url, "PUT", auth = true)
+                      pc.doOutput = true
+                      pc.setRequestProperty("Content-Type", "application/json")
+                      pc.outputStream.write(payload.toString().toByteArray())
+                      val code = pc.responseCode
+                      if (code in 200..299) "位置已同步" else "位置同步失败 HTTP $code"
+                  } catch (e: Exception) {
+                      "位置同步失败：" + (e.message ?: "网络不通")
+                  }
+              }
+
+              /** 读 share/ 下所有设备的动态（谁的手机、在哪、最近发生了什么） */
+              suspend fun listShares(): List<ShareDevice> = withContext(Dispatchers.IO) {
+                  val files = try {
+                      val c = http("https://api.github.com/repos/$repo/contents/share", auth = true)
+                      val t = body(c)
+                      if (c.responseCode == 404) return@withContext emptyList()
+                      if (c.responseCode !in 200..299) return@withContext emptyList()
+                      val arr = JSONArray(t)
+                      (0 until arr.length()).mapNotNull { i ->
+                          val n = arr.optJSONObject(i)?.optString("name") ?: return@mapNotNull null
+                          if (n.endsWith(".json")) n else null
+                      }
+                  } catch (_: Exception) {
+                      emptyList()
+                  }
+                  if (files.isEmpty()) return@withContext emptyList()
+                  val out = coroutineScope {
+                      files.take(30).map { f ->
+                          async(Dispatchers.IO) {
+                              try {
+                                  val u = "https://raw.githubusercontent.com/$repo/main/share/$f"
+                                  val c = http(u)
+                                  val t = body(c)
+                                  if (c.responseCode !in 200..299 || !t.trimStart().startsWith("{")) return@async null
+                                  val j = JSONObject(t)
+                                  val ev = mutableListOf<ShareEvent>()
+                                  j.optJSONArray("events")?.let { a ->
+                                      for (i in 0 until a.length()) {
+                                          val o = a.optJSONObject(i) ?: continue
+                                          ev.add(ShareEvent(o.optLong("t"), o.optString("title"), o.optString("detail")))
+                                      }
+                                  }
+                                  ShareDevice(
+                                      name = j.optString("name", f.removeSuffix(".json")),
+                                      role = j.optString("role", "android"),
+                                      lat = j.optDouble("lat", 0.0),
+                                      lon = j.optDouble("lon", 0.0),
+                                      place = j.optString("place", ""),
+                                      updatedAt = j.optLong("updatedAt", 0),
+                                      using = j.optBoolean("using", false),
+                                      currentApp = j.optString("currentApp", ""),
+                                      events = ev.sortedByDescending { it.t }
+                                  )
+                              } catch (_: Exception) {
+                                  null
+                              }
+                          }
+                      }.awaitAll()
+                  }.filterNotNull()
+                  out.sortedByDescending { it.updatedAt }
+              }
+
+              /** 把本机今天的手机使用情况写进 usage/<设备名>.json，苹果端读这个 */
+              suspend fun uploadUsage(): String = withContext(Dispatchers.IO) {
+                  val nm = Settings.name.ifEmpty { "安卓" }
+                  val path = "usage/" + java.net.URLEncoder.encode(nm, "UTF-8").replace("+", "%20") + ".json"
+                  val url = "https://api.github.com/repos/$repo/contents/$path"
+                  var sha = ""
+                  try {
+                      val gc = http(url, auth = true)
+                      val t = body(gc)
+                      if (gc.responseCode == 200) sha = JSONObject(t).optString("sha")
+                  } catch (_: Exception) {
+                  }
+                  if (token.isEmpty()) return@withContext "要回传得在设置里填 token"
+                  val payload = JSONObject()
+                  payload.put("message", "手机使用上报：" + nm)
+                  payload.put("content", Base64.encodeToString(Usage.toJson().toString(2).toByteArray(), Base64.NO_WRAP))
+                  if (sha.isNotEmpty()) payload.put("sha", sha)
+                  try {
+                      val pc = http(url, "PUT", auth = true)
+                      pc.doOutput = true
+                      pc.setRequestProperty("Content-Type", "application/json")
+                      pc.outputStream.write(payload.toString().toByteArray())
+                      val code = pc.responseCode
+                      val b = body(pc)
+                      if (code in 200..299) "已回传 · " + nm else "回传失败 HTTP $code " + b.take(60)
+                  } catch (e: Exception) {
+                      "回传失败：" + (e.message ?: "网络不通")
+                  }
+              }
+
+              /** 批准或驳回某个骑手的请假（写操作，必须 token） */
+              suspend fun approve(file: String, approved: Boolean, note: String): String = withContext(Dispatchers.IO) {
+                  if (token.isEmpty()) return@withContext "批请假要先在「设置」里填一次 token"
+                  val url = "https://api.github.com/repos/$repo/contents/riders/$file"
+                  val c = http(url, auth = true)
+                  val t = body(c)
+                  if (c.responseCode != 200) return@withContext "读不到这个骑手：HTTP ${c.responseCode}"
+                  val fo = JSONObject(t)
+                  val sha = fo.optString("sha")
+                  val content = fo.optString("content").replace("\n", "")
+                  val j = JSONObject(String(Base64.decode(content, Base64.DEFAULT)))
+                  val leave = j.optJSONObject("leave") ?: JSONObject()
+                  leave.put("status", if (approved) "approved" else "rejected")
+                  leave.put("note", note)
+                  leave.put("by", "站长")
+                  j.put("leave", leave)
+
+                  val payload = JSONObject()
+                  payload.put("message", "站长处理请假：${j.optString("name")} " + if (approved) "同意" else "不同意")
+                  payload.put("content", Base64.encodeToString(j.toString(2).toByteArray(), Base64.NO_WRAP))
+                  if (sha.isNotEmpty()) payload.put("sha", sha)
+
+                  val pc = http(url, "PUT", auth = true)
+                  pc.doOutput = true
+                  pc.setRequestProperty("Content-Type", "application/json")
+                  pc.outputStream.write(payload.toString().toByteArray())
+                  val pcode = pc.responseCode
+                  if (pcode in 200..299) "已处理：${j.optString("name")}" else "处理失败：HTTP $pcode"
+              }
+          }
+          // MARK: - 聊天（站长 ←→ 骑士）
+
+          data class ChatMsg(val id: String, val text: String, val ts: Long, val from: String)
+
+          data class ChatData(
+              val msgs: List<ChatMsg>,
+              val riderReadTs: Long,
+              val bossReadTs: Long
+          ) {
+              val lastRiderTs: Long get() = msgs.filter { it.from == "rider" }.maxOfOrNull { it.ts } ?: 0L
+          }
+
+          /** 读仓库里的一个小文件：有 token 走 contents 接口（实时），没有就走 raw */
+          suspend fun readRepo(path: String): String? = withContext(Dispatchers.IO) {
+              if (token.isNotEmpty()) {
+                  try {
+                      val c = http("https://api.github.com/repos/$repo/contents/$path", auth = true)
+                      val t = body(c)
+                      if (c.responseCode in 200..299) {
+                          val content = JSONObject(t).optString("content").replace("\n", "")
+                          return@withContext String(Base64.decode(content, Base64.DEFAULT))
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+              val urls = listOf(
+                  "https://raw.githubusercontent.com/$repo/main/$path",
+                  "https://cdn.jsdelivr.net/gh/$repo@main/$path"
+              )
+              for (u in urls) {
+                  try {
+                      val c = http(u)
+                      val t = body(c)
+                      if (c.responseCode in 200..299 && t.trimStart().startsWith("{")) return@withContext t
+                  } catch (_: Exception) {
+                  }
+              }
+              return@withContext null
+          }
+
+          /** 写仓库里的一个小文件（要 token） */
+          suspend fun writeRepo(path: String, text: String, note: String): Boolean = withContext(Dispatchers.IO) {
+              if (token.isEmpty()) return@withContext false
+              val url = "https://api.github.com/repos/$repo/contents/$path"
+              var sha = ""
+              try {
+                  val gc = http(url, auth = true)
+                  if (gc.responseCode == 200) sha = JSONObject(body(gc)).optString("sha")
+              } catch (_: Exception) {
+              }
+              val payload = JSONObject()
+              payload.put("message", note)
+              payload.put("content", Base64.encodeToString(text.toByteArray(), Base64.NO_WRAP))
+              if (sha.isNotEmpty()) payload.put("sha", sha)
+              return@withContext try {
+                  val pc = http(url, "PUT", auth = true)
+                  pc.doOutput = true
+                  pc.setRequestProperty("Content-Type", "application/json")
+                  pc.outputStream.write(payload.toString().toByteArray())
+                  pc.responseCode in 200..299
+              } catch (_: Exception) {
+                  false
+              }
+          }
+
+          private fun parseChat(text: String?): List<ChatMsg> {
+              if (text == null) return emptyList()
+              val out = mutableListOf<ChatMsg>()
+              try {
+                  val arr = JSONObject(text).optJSONArray("messages") ?: return emptyList()
+                  for (i in 0 until arr.length()) {
+                      val o = arr.optJSONObject(i) ?: continue
+                      val t = o.optString("text", "")
+                      if (t.isEmpty()) continue
+                      out.add(ChatMsg(o.optString("id"), t, o.optLong("ts"), o.optString("from", "rider")))
+                  }
+              } catch (_: Exception) {
+              }
+              return out.sortedBy { it.ts }
+          }
+
+          suspend fun loadChat(): ChatData {
+              val rider = parseChat(readRepo("chat/rider.json"))
+              val boss = parseChat(readRepo("chat/boss.json"))
+              val rr = try {
+                  JSONObject(readRepo("chat/rider_read.json") ?: "{}").optLong("ts")
+              } catch (e: Exception) {
+                  0L
+              }
+              val br = try {
+                  JSONObject(readRepo("chat/boss_read.json") ?: "{}").optLong("ts")
+              } catch (e: Exception) {
+                  0L
+              }
+              val all = (rider + boss).sortedBy { it.ts }.takeLast(200)
+              return ChatData(all, rr, br)
+          }
+
+          /** 站长发一条 */
+          suspend fun sendChat(text: String): String {
+              val clean = text.trim()
+              if (clean.isEmpty()) return "说点啥再发"
+              if (token.isEmpty()) return "没填 token，发不出去（设置里填一次就行）"
+              val old = parseChat(readRepo("chat/boss.json"))
+              val ts = System.currentTimeMillis()
+              val list = (old + ChatMsg("b-" + ts, clean.take(300), ts, "boss")).takeLast(200)
+              val arr = JSONArray()
+              for (m in list) {
+                  val o = JSONObject()
+                  o.put("id", m.id)
+                  o.put("text", m.text)
+                  o.put("ts", m.ts)
+                  o.put("from", m.from)
+                  arr.put(o)
+              }
+              val body = JSONObject().put("messages", arr).toString()
+              return if (writeRepo("chat/boss.json", body, "站长消息 $ts")) "已发送" else "发送失败，检查 token 和网络"
+          }
+
+          /** 站长看到骑士的消息了 */
+          suspend fun markBossRead(ts: Long) {
+              if (ts <= 0 || token.isEmpty()) return
+              writeRepo("chat/boss_read.json", JSONObject().put("ts", ts).toString(), "站长已读 $ts")
+          }
+
+          /** 站长自己的最后阅读时间，用来给骑士端显示已读 */
+          suspend fun bossReadTs(): Long = try {
+              JSONObject(readRepo("chat/boss_read.json") ?: "{}").optLong("ts")
+          } catch (e: Exception) {
+              0L
+          }
+          K_API
+          cat > app/src/main/java/com/example/didaadmin/Feed.kt <<'K_FEED'
+          package com.example.didaadmin
+
+          /** 服务和界面之间就靠这个当共享内存：服务每 10 秒拉一次，界面每秒读一次 */
+          object Feed {
+              var riders: List<Rider> = emptyList()
+              var lastAt: Long = 0L
+              var error: String = ""
+              var busy: Boolean = false
+          }
+          K_FEED
+          cat > app/src/main/java/com/example/didaadmin/Usage.kt <<'K_USAGE'
+          package com.example.didaadmin
+
+          import android.app.AppOpsManager
+          import android.app.KeyguardManager
+          import android.app.usage.UsageEvents
+          import android.app.usage.UsageStatsManager
+          import android.content.Context
+          import android.os.PowerManager
+          import android.os.Process
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          data class AppUse(val pkg: String, var app: String, var seconds: Long, var opens: Int)
+
+          /** 今天这台手机在干什么：谁在前台、亮了多久、每个应用用了多久 */
+          object Usage {
+
+              var day: String = ""
+              var screenSeconds: Long = 0
+              var onPhoneSeconds: Long = 0
+              val apps: MutableMap<String, AppUse> = LinkedHashMap()
+
+              var interactive: Boolean = true
+              var unlocked: Boolean = true
+              var currentPkg: String = ""
+              var currentApp: String = ""
+              var currentSince: Long = 0L
+              private var lastPkg: String = ""
+
+              var lastUploadAt: Long = 0L
+              var lastMsg: String = ""
+              var uploading: Boolean = false
+
+              fun dayKey(): String = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(Date())
+
+              fun hasPermission(c: Context): Boolean {
+                  val am = c.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+                  val mode = am.checkOpNoThrow(
+                      AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), c.packageName
+                  )
+                  return mode == AppOpsManager.MODE_ALLOWED
+              }
+
+              fun labelOf(c: Context, pkg: String): String {
+                  return try {
+                      val pm = c.packageManager
+                      val info = pm.getApplicationInfo(pkg, 0)
+                      pm.getApplicationLabel(info).toString()
+                  } catch (_: Exception) {
+                      pkg.substringAfterLast('.')
+                  }
+              }
+
+              private fun foregroundPkg(c: Context): String? {
+                  val usm = c.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return null
+                  val end = System.currentTimeMillis()
+                  try {
+                      val ev = usm.queryEvents(end - 120_000, end)
+                      var pkg: String? = null
+                      val e = UsageEvents.Event()
+                      while (ev.hasNextEvent()) {
+                          ev.getNextEvent(e)
+                          if (e.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) pkg = e.packageName
+                      }
+                      if (pkg != null) return pkg
+                      val stats = usm.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, end - 12 * 3600_000L, end)
+                      return stats?.filter { it.lastTimeUsed > 0 }?.maxByOrNull { it.lastTimeUsed }?.packageName
+                  } catch (_: Exception) {
+                      return null
+                  }
+              }
+
+              /** 每 20 秒采样一次，按间隔把时间记到对应应用头上 */
+              fun sample(c: Context, elapsedMs: Long) {
+                  val today = dayKey()
+                  if (day.isEmpty()) {
+                      day = today
+                      load(c)
+                  }
+                  if (day != today) {
+                      day = today
+                      screenSeconds = 0
+                      onPhoneSeconds = 0
+                      apps.clear()
+                      lastPkg = ""
+                  }
+                  val pm = c.getSystemService(Context.POWER_SERVICE) as PowerManager
+                  val km = c.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                  interactive = pm.isInteractive
+                  unlocked = !km.isKeyguardLocked
+                  val using = interactive && unlocked
+                  val sec = (elapsedMs / 1000).coerceIn(0, 300)
+
+                  val pkg = foregroundPkg(c)
+                  if (pkg != null && pkg != c.packageName) {
+                      if (pkg != currentPkg) currentSince = System.currentTimeMillis()
+                      currentPkg = pkg
+                      currentApp = labelOf(c, pkg)
+                  }
+
+                  if (!using) return
+                  screenSeconds += sec
+                  if (currentPkg.isEmpty()) return
+                  onPhoneSeconds += sec
+                  val a = apps.getOrPut(currentPkg) { AppUse(currentPkg, currentApp, 0, 0) }
+                  a.app = currentApp
+                  a.seconds += sec
+                  if (lastPkg != currentPkg) {
+                      a.opens += 1
+                      lastPkg = currentPkg
+                  }
+              }
+
+              fun top(n: Int): List<AppUse> = apps.values.sortedByDescending { it.seconds }.take(n)
+
+              fun currentMinutes(): Long = if (currentSince <= 0) 0 else ((System.currentTimeMillis() - currentSince) / 60000)
+
+              // ---------- 本地存档 ----------
+              fun save(c: Context) {
+                  val j = JSONObject()
+                  j.put("day", day)
+                  j.put("screen", screenSeconds)
+                  j.put("onPhone", onPhoneSeconds)
+                  val arr = JSONArray()
+                  apps.values.forEach { a ->
+                      val o = JSONObject()
+                      o.put("pkg", a.pkg); o.put("app", a.app); o.put("sec", a.seconds); o.put("opens", a.opens)
+                      arr.put(o)
+                  }
+                  j.put("apps", arr)
+                  c.getSharedPreferences("dida_watch_data", Context.MODE_PRIVATE).edit()
+                      .putString("today", j.toString()).apply()
+              }
+
+              fun load(c: Context) {
+                  try {
+                      val raw = c.getSharedPreferences("dida_watch_data", Context.MODE_PRIVATE)
+                          .getString("today", "") ?: ""
+                      if (raw.isEmpty()) return
+                      val j = JSONObject(raw)
+                      day = j.optString("day", "")
+                      screenSeconds = j.optLong("screen", 0)
+                      onPhoneSeconds = j.optLong("onPhone", 0)
+                      apps.clear()
+                      val arr = j.optJSONArray("apps") ?: JSONArray()
+                      for (i in 0 until arr.length()) {
+                          val o = arr.optJSONObject(i) ?: continue
+                          val pkg = o.optString("pkg")
+                          if (pkg.isEmpty()) continue
+                          apps[pkg] = AppUse(pkg, o.optString("app", pkg), o.optLong("sec", 0), o.optInt("opens", 0))
+                      }
+                  } catch (_: Exception) {
+                  }
+              }
+
+              /** 上传给苹果端看的格式 */
+              fun toJson(): JSONObject {
+                  val j = JSONObject()
+                  j.put("app", "滴答监测")
+                  j.put("role", "watch")
+                  j.put("name", Settings.name)
+                  j.put("day", day.ifEmpty { dayKey() })
+                  j.put("updatedAt", System.currentTimeMillis())
+                  j.put("screenOn", interactive)
+                  j.put("unlocked", unlocked)
+                  j.put("using", interactive && unlocked)
+                  j.put("onPhoneSeconds", onPhoneSeconds)
+                  j.put("screenSeconds", screenSeconds)
+                  val cur = JSONObject()
+                  cur.put("pkg", currentPkg)
+                  cur.put("app", currentApp)
+                  cur.put("minutes", currentMinutes())
+                  j.put("current", cur)
+                  val arr = JSONArray()
+                  top(20).forEach { a ->
+                      val o = JSONObject()
+                      o.put("pkg", a.pkg)
+                      o.put("app", a.app)
+                      o.put("seconds", a.seconds)
+                      o.put("opens", a.opens)
+                      arr.put(o)
+                  }
+                  j.put("apps", arr)
+                  return j
+              }
+          }
+          K_USAGE
+          cat > app/src/main/java/com/example/didaadmin/Share.kt <<'K_SHARE'
+          package com.example.didaadmin
+
+          import android.Manifest
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.location.Location
+          import android.location.LocationListener
+          import android.location.LocationManager
+          import android.os.Bundle
+          import android.os.Looper
+          import androidx.core.content.ContextCompat
+          import org.json.JSONArray
+          import org.json.JSONObject
+
+          data class Place(val name: String, val lat: Double, val lon: Double, val r: Float, var inside: Boolean = false)
+
+          /**
+           * 位置共享 + 自动报备：自己的位置、哪些地方（家/公司/站点）进出过、今天发生过什么。
+           * 全部塞进一个文件 share/<设备名>.json，另一头（iPhone）直接读。
+           */
+          object Share {
+
+              var lat: Double = 0.0
+              var lon: Double = 0.0
+              var acc: Float = 0f
+              var placeName: String = ""
+              var lastAt: Long = 0L
+              var lastUp: Long = 0L
+              var lastEvent: String = ""
+              var lastPkg: String = ""
+
+              val places: MutableList<Place> = mutableListOf()
+              val events: MutableList<JSONObject> = mutableListOf()
+
+              private var listener: LocationListener? = null
+              private var started = false
+
+              fun load(c: Context) {
+                  val sp = c.getSharedPreferences("dida_share", Context.MODE_PRIVATE)
+                  places.clear()
+                  try {
+                      val pa = JSONArray(sp.getString("places", "[]") ?: "[]")
+                      for (i in 0 until pa.length()) {
+                          val o = pa.optJSONObject(i) ?: continue
+                          places.add(Place(o.optString("name"), o.optDouble("lat"), o.optDouble("lon"),
+                              o.optDouble("r", 200.0).toFloat(), o.optBoolean("inside", false)))
+                      }
+                  } catch (_: Exception) {
+                  }
+                  events.clear()
+                  try {
+                      val ea = JSONArray(sp.getString("events", "[]") ?: "[]")
+                      for (i in 0 until ea.length()) {
+                          ea.optJSONObject(i)?.let { events.add(it) }
+                      }
+                  } catch (_: Exception) {
+                  }
+                  lat = sp.getString("lat", "0")?.toDoubleOrNull() ?: 0.0
+                  lon = sp.getString("lon", "0")?.toDoubleOrNull() ?: 0.0
+                  placeName = sp.getString("place", "") ?: ""
+                  lastAt = sp.getLong("lastAt", 0)
+              }
+
+              fun save(c: Context) {
+                  val pa = JSONArray()
+                  places.forEach {
+                      val o = JSONObject()
+                      o.put("name", it.name); o.put("lat", it.lat); o.put("lon", it.lon)
+                      o.put("r", it.r); o.put("inside", it.inside)
+                      pa.put(o)
+                  }
+                  val ea = JSONArray()
+                  events.take(60).forEach { ea.put(it) }
+                  c.getSharedPreferences("dida_share", Context.MODE_PRIVATE).edit()
+                      .putString("places", pa.toString())
+                      .putString("events", ea.toString())
+                      .putString("lat", lat.toString())
+                      .putString("lon", lon.toString())
+                      .putString("place", placeName)
+                      .putLong("lastAt", lastAt)
+                      .apply()
+              }
+
+              fun addEvent(kind: String, title: String, detail: String) {
+                  val o = JSONObject()
+                  o.put("t", System.currentTimeMillis())
+                  o.put("kind", kind)
+                  o.put("title", title)
+                  o.put("detail", detail)
+                  events.add(0, o)
+                  while (events.size > 60) events.removeAt(events.size - 1)
+                  lastEvent = title
+              }
+
+              private fun km(la1: Double, lo1: Double, la2: Double, lo2: Double): Double {
+                  val r = 6371.0
+                  val dLat = Math.toRadians(la2 - la1)
+                  val dLon = Math.toRadians(lo2 - lo1)
+                  val a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                      Math.cos(Math.toRadians(la1)) * Math.cos(Math.toRadians(la2)) *
+                      Math.sin(dLon / 2) * Math.sin(dLon / 2)
+                  return r * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
+              }
+
+              /** 收到新坐标：更新位置，判断进出哪些地方，自动记一条 */
+              fun onLocation(c: Context, la: Double, lo: Double, accuracy: Float) {
+                  lat = la
+                  lon = lo
+                  acc = accuracy
+                  lastAt = System.currentTimeMillis()
+                  var cur = ""
+                  places.forEach { p ->
+                      val d = km(la, lo, p.lat, p.lon) * 1000.0
+                      val inside = d <= p.r
+                      if (inside) cur = p.name
+                      if (inside != p.inside) {
+                          p.inside = inside
+                          if (inside) {
+                              addEvent("place", "到" + p.name + "了", "进了「" + p.name + "」")
+                          } else {
+                              addEvent("place", "离开了" + p.name, "出了「" + p.name + "」")
+                          }
+                      }
+                  }
+                  placeName = cur
+                  save(c)
+              }
+
+              /** 用当前位置设一个地方（家 / 公司 / 站点） */
+              fun putPlace(c: Context, name: String): String {
+                  if (lat == 0.0 && lon == 0.0) return "还没有定位，等一会儿再试"
+                  places.removeAll { it.name == name }
+                  places.add(Place(name, lat, lon, 200f, true))
+                  addEvent("place", "设好了「" + name + "」", name)
+                  save(c)
+                  return "已把当前位置设成「" + name + "」"
+              }
+
+              fun start(c: Context) {
+                  if (started) return
+                  val fine = ContextCompat.checkSelfPermission(c, Manifest.permission.ACCESS_FINE_LOCATION)
+                  val coarse = ContextCompat.checkSelfPermission(c, Manifest.permission.ACCESS_COARSE_LOCATION)
+                  if (fine != PackageManager.PERMISSION_GRANTED && coarse != PackageManager.PERMISSION_GRANTED) return
+                  val lm = c.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
+                  val l = object : LocationListener {
+                      override fun onLocationChanged(location: Location) {
+                          if (location.latitude != 0.0 || location.longitude != 0.0) {
+                              onLocation(c, location.latitude, location.longitude, location.accuracy)
+                          }
+                      }
+
+                      override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+                      override fun onProviderEnabled(provider: String) {}
+                      override fun onProviderDisabled(provider: String) {}
+                  }
+                  listener = l
+                  try {
+                      if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                          lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 60_000L, 20f, l, Looper.getMainLooper())
+                      }
+                      if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                          lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 60_000L, 20f, l, Looper.getMainLooper())
+                      }
+                      lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)?.let {
+                          onLocation(c, it.latitude, it.longitude, it.accuracy)
+                      }
+                      started = true
+                  } catch (_: SecurityException) {
+                  } catch (_: Exception) {
+                  }
+              }
+
+              fun toJson(): JSONObject {
+                  val j = JSONObject()
+                  j.put("name", Settings.name)
+                  j.put("role", "android")
+                  j.put("lat", lat)
+                  j.put("lon", lon)
+                  j.put("acc", acc.toDouble())
+                  j.put("place", placeName)
+                  j.put("updatedAt", System.currentTimeMillis())
+                  j.put("using", Usage.interactive && Usage.unlocked)
+                  j.put("currentApp", Usage.currentApp)
+                  val ea = JSONArray()
+                  events.take(30).forEach { ea.put(it) }
+                  j.put("events", ea)
+                  return j
+              }
+          }
+          K_SHARE
+          cat > app/src/main/java/com/example/didaadmin/Login.kt <<'K_LOGIN'
+          package com.example.didaadmin
+
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableStateOf
+          import androidx.compose.runtime.setValue
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.withContext
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          /**
+           * 用 GitHub 账号登录一次（官方设备授权），之后永久自动连。
+           * 登录只发生在 GitHub 自己的页面上，App 只拿回一个能读写这个仓库的令牌，存本机。
+           */
+          object GitHubLogin {
+
+              private const val CLIENT_ID = "178c6fc778ccc68e1d6a"
+
+              var code by mutableStateOf("")
+              var msg by mutableStateOf("还没登录")
+              var busy by mutableStateOf(false)
+              var done by mutableStateOf(false)
+
+              private fun post(url: String, body: String): JSONObject {
+                  val c = URL(url).openConnection() as HttpURLConnection
+                  c.requestMethod = "POST"
+                  c.connectTimeout = 20000
+                  c.readTimeout = 20000
+                  c.doOutput = true
+                  c.setRequestProperty("Accept", "application/json")
+                  c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                  c.outputStream.write(body.toByteArray())
+                  val txt = c.inputStream.bufferedReader().use { it.readText() }
+                  return JSONObject(txt)
+              }
+
+              fun openBrowser(c: Context) {
+                  try {
+                      c.startActivity(
+                          Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/login/device"))
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      )
+                  } catch (_: Exception) {
+                  }
+              }
+
+              suspend fun start(c: Context) {
+                  if (busy) return
+                  busy = true
+                  done = false
+                  code = ""
+                  msg = "正在向 GitHub 要登录码…"
+                  withContext(Dispatchers.IO) {
+                      try {
+                          val j = post("https://github.com/login/device/code", "client_id=$CLIENT_ID&scope=repo")
+                          code = j.optString("user_code")
+                          val dev = j.optString("device_code")
+                          val iv = j.optInt("interval", 5).let { if (it < 5) 5 else it }
+                          msg = "在浏览器里输入这个码，点 Authorize"
+                          var waited = 0
+                          var tok = ""
+                          while (waited < 880) {
+                              delay(iv * 1000L)
+                              waited += iv
+                              val p = post(
+                                  "https://github.com/login/oauth/access_token",
+                                  "client_id=$CLIENT_ID&device_code=$dev&grant_type=urn:ietf:params:oauth:grant-type:device_code"
+                              )
+                              val t = p.optString("access_token")
+                              if (t.isNotEmpty()) {
+                                  tok = t
+                                  break
+                              }
+                              when (p.optString("error")) {
+                                  "access_denied" -> {
+                                      msg = "授权被取消了，再点一次登录"
+                                      busy = false
+                                      return@withContext
+                                  }
+                                  "expired_token" -> {
+                                      msg = "这个码过期了，重新点登录"
+                                      busy = false
+                                      return@withContext
+                                  }
+                              }
+                          }
+                          if (tok.isNotEmpty()) {
+                              Settings.saveToken(c, tok)
+                              done = true
+                              msg = "登录成功，以后打开就自动连"
+                          } else {
+                              msg = "等太久没授权，重新点登录"
+                          }
+                      } catch (e: Exception) {
+                          msg = "登录失败：" + (e.message ?: "网络不通")
+                      }
+                      busy = false
+                  }
+              }
+          }
+          K_LOGIN
+          cat > app/src/main/java/com/example/didaadmin/AdminService.kt <<'K_SVC'
+          package com.example.didaadmin
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.SystemClock
+          import androidx.core.app.NotificationCompat
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.isActive
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+
+          /**
+           * 站长端的“后台不断”：前台服务，每 10 秒拉一次骑手数据，
+           * 锁屏、切出去也在跑，通知栏一直显示在线人数和今日总额。
+           */
+          class AdminService : Service() {
+
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  createChannel()
+                  Share.load(this)
+                  Share.start(this)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  startForeground(1, buildNotification())
+                  loopOnce()
+                  return START_STICKY
+              }
+
+              private var started = false
+
+              private fun loopOnce() {
+                  if (started) return
+                  started = true
+                  scope.launch {
+                      if (Usage.day.isEmpty()) {
+                          Usage.day = Usage.dayKey()
+                          Usage.load(this@AdminService)
+                      }
+                      var lastTick = SystemClock.elapsedRealtime()
+                      var lastSave = lastTick
+                      var lastUsageUp = 0L
+                      var lastShareUp = 0L
+                      while (isActive) {
+                          delay(10_000)
+                          Feed.busy = true
+                          try {
+                              val list = Api.listRiders()
+                              Feed.riders = list
+                              Feed.lastAt = System.currentTimeMillis()
+                              Feed.error = ""
+                          } catch (e: Exception) {
+                              Feed.error = e.message ?: "连不上"
+                          }
+                          Feed.busy = false
+
+                          // 顺便采一次“本机现在在用哪个应用”
+                          val now = SystemClock.elapsedRealtime()
+                          try {
+                              Usage.sample(this@AdminService, now - lastTick)
+                          } catch (_: Exception) {
+                          }
+                          lastTick = now
+                          if (now - lastSave > 60_000) {
+                              lastSave = now
+                              Usage.save(this@AdminService)
+                          }
+                          // 前台应用变了，记一条"打开了 xx"
+                          if (Usage.currentApp.isNotEmpty() && Usage.currentApp != Share.lastPkg &&
+                              Usage.interactive && Usage.unlocked
+                          ) {
+                              val prev = Share.lastPkg
+                              Share.lastPkg = Usage.currentApp
+                              if (prev.isNotEmpty()) {
+                                  Share.addEvent("app", "打开了 " + Usage.currentApp, "之前是 " + prev)
+                                  Share.save(this@AdminService)
+                              }
+                          }
+                          if (Settings.auto && now - lastShareUp > 90_000) {
+                              lastShareUp = now
+                              Api.uploadShare()
+                          }
+                          if (Settings.auto && now - lastUsageUp > 180_000) {
+                              lastUsageUp = now
+                              Usage.uploading = true
+                              Usage.lastMsg = Api.uploadUsage()
+                              Usage.lastUploadAt = System.currentTimeMillis()
+                              Usage.uploading = false
+                          }
+                          withContext(Dispatchers.Main) { refreshNotification() }
+                      }
+                  }
+              }
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val ch = NotificationChannel("dida_admin_live", "实时连接", NotificationManager.IMPORTANCE_LOW)
+                      ch.setShowBadge(false)
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      nm.createNotificationChannel(ch)
+                  }
+              }
+
+              private fun buildNotification(): Notification {
+                  val intent = Intent(this, MainActivity::class.java)
+                  val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  else PendingIntent.FLAG_UPDATE_CURRENT
+                  val pi = PendingIntent.getActivity(this, 0, intent, flags)
+                  val online = Feed.riders.count { it.running }
+                  val today = Feed.riders.sumOf { it.earned }
+                  val title = if (Feed.error.isNotEmpty()) "⚠︎ 连接断了：" + Feed.error
+                  else "● 在线 $online 人 · 今日 ¥" + String.format("%.0f", today)
+                  val text = if (Feed.error.isNotEmpty()) "还会自动重试，不用管它"
+                  else if (Usage.currentApp.isNotEmpty() && Usage.interactive && Usage.unlocked)
+                      "现在：${Usage.currentApp} · 亮屏 " + durText(Usage.screenSeconds)
+                  else "已连接 · ${Feed.riders.size} 个骑手 · 每 10 秒自动刷新"
+                  return NotificationCompat.Builder(this, "dida_admin_live")
+                      .setContentTitle(title)
+                      .setContentText(text)
+                      .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(true)
+                      .setContentIntent(pi)
+                      .setPriority(NotificationCompat.PRIORITY_LOW)
+                      .build()
+              }
+
+              private fun refreshNotification() {
+                  try {
+                      val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                      nm.notify(1, buildNotification())
+                  } catch (_: Exception) {
+                  }
+              }
+
+              override fun onDestroy() {
+                  scope.launch { }
+                  super.onDestroy()
+              }
+          }
+          K_SVC
+          cat > app/src/main/java/com/example/didaadmin/MainActivity.kt <<'K_MAIN'
+          package com.example.didaadmin
+
+          import android.os.Bundle
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.setContent
+          import androidx.compose.foundation.Canvas
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.border
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.verticalScroll
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.Path
+          import androidx.compose.ui.graphics.StrokeCap
+          import androidx.compose.ui.graphics.drawscope.Stroke
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+
+          val Orange = Color(0xFFFF8A1F)
+          val BgDark = Color(0xFF0B0B0D)
+          val CardDark = Color(0xFF16161A)
+          val SubText = Color(0xFF8E8E97)
+          val GreenC = Color(0xFF34D399)
+          val BlueC = Color(0xFF3B82F6)
+          val RedC = Color(0xFFFF5A5F)
+
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  Settings.load(this)
+                  val perms = mutableListOf<String>()
+                  if (android.os.Build.VERSION.SDK_INT >= 33) perms.add(android.Manifest.permission.POST_NOTIFICATIONS)
+                  perms.add(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                  perms.add(android.Manifest.permission.ACCESS_COARSE_LOCATION)
+                  requestPermissions(perms.toTypedArray(), 9)
+                  try {
+                      androidx.core.content.ContextCompat.startForegroundService(
+                          this, android.content.Intent(this, AdminService::class.java)
+                      )
+                  } catch (_: Exception) {
+                  }
+                  setContent {
+                      MaterialTheme(colorScheme = darkColorScheme(primary = Orange)) {
+                          AdminApp()
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun AdminApp() {
+              val ctx = LocalContext.current
+              val scope = rememberCoroutineScope()
+              val riders = remember { mutableStateListOf<Rider>() }
+              var loading by remember { mutableStateOf(false) }
+              var msg by remember { mutableStateOf("") }
+              var tab by remember { mutableStateOf(0) }
+              var selected by remember { mutableStateOf<Rider?>(null) }
+              var lastAt by remember { mutableStateOf(0L) }
+              var autoErr by remember { mutableStateOf("") }
+              var auto by remember { mutableStateOf(Settings.auto) }
+              var nowSec by remember { mutableStateOf(0L) }
+
+              fun refresh(silent: Boolean = false) {
+                  scope.launch {
+                      if (!silent) loading = true
+                      try {
+                          val list = Api.listRiders()
+                          Feed.riders = list
+                          Feed.lastAt = System.currentTimeMillis()
+                          Feed.error = ""
+                          msg = ""
+                      } catch (e: Exception) {
+                          Feed.error = e.message ?: "加载失败"
+                          if (!silent) msg = Feed.error
+                      }
+                      loading = false
+                  }
+              }
+
+              LaunchedEffect(Unit) { refresh() }
+
+              LaunchedEffect(auto) {
+                  while (true) {
+                      delay(1000)
+                      nowSec = System.currentTimeMillis()
+                  }
+              }
+
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      delay(1000)
+                      if (Feed.riders.size != riders.size || riders.firstOrNull()?.updatedAt != Feed.riders.firstOrNull()?.updatedAt || riders.firstOrNull()?.earned != Feed.riders.firstOrNull()?.earned) {
+                          riders.clear()
+                          riders.addAll(Feed.riders)
+                          val cur = selected
+                          if (cur != null) selected = Feed.riders.firstOrNull { it.file == cur.file }
+                      }
+                      lastAt = Feed.lastAt
+                      autoErr = Feed.error
+                  }
+              }
+
+              val detail = selected
+              Column(Modifier.fillMaxSize().background(BgDark)) {
+                  Row(
+                      Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 14.dp, bottom = 4.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      if (detail != null) {
+                          Text("‹ 返回", color = Orange, fontSize = 15.sp,
+                              modifier = Modifier.clickable { selected = null }.padding(end = 10.dp))
+                      }
+                      Column(Modifier.weight(1f)) {
+                          Text(if (detail == null) "滴答站长" else detail.name,
+                              color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                          Text(if (detail == null) "看谁在线、谁跑够" else "一个人的今天",
+                              color = SubText, fontSize = 11.sp)
+                      }
+                      Column(horizontalAlignment = Alignment.End,
+                          modifier = Modifier.clickable { refresh() }.padding(8.dp)) {
+                          Text(if (loading) "刷新中…" else "刷新", color = Orange, fontSize = 13.sp)
+                          val gap = if (lastAt == 0L) 0 else ((nowSec - lastAt) / 1000).toInt()
+                          val live = auto && autoErr.isEmpty() && gap in 0..30
+                          Text(
+                              if (autoErr.isNotEmpty()) "连接断了"
+                              else if (!auto) "手动刷新"
+                              else if (lastAt == 0L) "连接中…"
+                              else (if (live) "● 实时 · " else "○ ") + gap + " 秒前",
+                              color = if (autoErr.isNotEmpty()) RedC else if (live) GreenC else SubText,
+                              fontSize = 10.sp
+                          )
+                      }
+                  }
+
+                  Box(Modifier.weight(1f)) {
+                      when {
+                          detail != null -> DetailPage(detail)
+                          tab == 0 -> OverviewPage(riders, msg) { selected = it }
+                          tab == 1 -> RidersPage(riders, msg) { selected = it }
+                          tab == 2 -> ChatPage(riders)
+                          tab == 3 -> MonitorPage(ctx) { refresh() }
+                          tab == 4 -> SharePage(ctx)
+                          else -> SettingsPage(ctx, onSaved = { refresh() }, onAutoChange = { v -> auto = v })
+                      }
+                  }
+
+                  if (detail == null) {
+                      Row(
+                          Modifier.fillMaxWidth()
+                              .background(if (tab == 4) Color.White else Color(0xFF0E0E11))
+                              .padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 10.dp)
+                      ) {
+                          Row(
+                              Modifier.fillMaxWidth()
+                                  .background(if (tab == 4) Color(0xFFF3F3F6) else Color(0xFF17171B), RoundedCornerShape(22.dp))
+                                  .padding(vertical = 7.dp),
+                              horizontalArrangement = Arrangement.SpaceEvenly
+                          ) {
+                              NavItem("总览", tab == 0, tab == 4) { tab = 0 }
+                              NavItem("骑手", tab == 1, tab == 4) { tab = 1 }
+                              NavItem("聊天", tab == 2, tab == 4) { tab = 2 }
+                              NavItem("本机", tab == 3, tab == 4) { tab = 3 }
+                              NavItem("动态", tab == 4, tab == 4) { tab = 4 }
+                              NavItem("设置", tab == 5, tab == 4) { tab = 5 }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun NavItem(name: String, active: Boolean, light: Boolean, onClick: () -> Unit) {
+              val on = if (light) Color(0xFF1A1A1C) else Orange
+              val off = if (light) Color(0xFF8A8A91) else SubText
+              Text(name, color = if (active) on else off, fontSize = 12.sp,
+                  fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                  modifier = Modifier.clickable { onClick() }.padding(horizontal = 5.dp, vertical = 4.dp))
+          }
+
+          @Composable
+          fun TabItem(name: String, active: Boolean, onClick: () -> Unit) {
+              Text(name, color = if (active) Orange else SubText, fontSize = 13.sp,
+                  fontWeight = FontWeight.SemiBold,
+                  modifier = Modifier.clickable { onClick() }.padding(horizontal = 14.dp, vertical = 6.dp))
+          }
+
+          @Composable
+          fun CardBox(content: @Composable ColumnScope.() -> Unit) {
+              Column(
+                  Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)
+                      .background(CardDark, RoundedCornerShape(16.dp)).padding(14.dp),
+                  content = content
+              )
+          }
+
+          fun onlineText(sec: Int): String {
+              val h = sec / 3600
+              val m = (sec % 3600) / 60
+              return if (h > 0) "%d 小时 %02d 分".format(h, m) else "%d 分".format(m)
+          }
+
+          fun agoText(t: Long): String {
+              if (t <= 0) return "没上报过"
+              val s = ((System.currentTimeMillis() - t) / 1000).toInt()
+              return when {
+                  s < 60 -> "刚刚上报"
+                  s < 3600 -> "${s / 60} 分钟前"
+                  s < 86400 -> "${s / 3600} 小时前"
+                  else -> "${s / 86400} 天前"
+              }
+          }
+
+          @Composable
+          fun OverviewPage(riders: List<Rider>, msg: String, onClick: (Rider) -> Unit) {
+              val totalEarned = riders.sumOf { it.earned }
+              val totalOrders = riders.sumOf { it.orders }
+              val online = riders.count { it.running }
+              val reached = riders.count { it.reached }
+              val km = riders.sumOf { it.km }
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  Spacer(Modifier.height(8.dp))
+                  CardBox {
+                      Text("今天全站", color = SubText, fontSize = 12.sp)
+                      Text("¥" + String.format("%.0f", totalEarned), color = Orange, fontSize = 40.sp,
+                          fontWeight = FontWeight.Bold)
+                      Text("$totalOrders 单 · $online 人在线 · $reached 人达标", color = SubText, fontSize = 12.sp)
+                  }
+                  Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                      MiniStat("在线", "$online/${riders.size}", if (online > 0) GreenC else SubText, Modifier.weight(1f))
+                      MiniStat("达标", "${reached}人", if (reached > 0) Orange else SubText, Modifier.weight(1f))
+                      MiniStat("总里程", String.format("%.1f km", km), Color.White, Modifier.weight(1f))
+                  }
+                  CardBox {
+                      Text("谁跑得最多", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(6.dp))
+                      if (riders.isEmpty()) {
+                          Text("已连上 · 还没有骑手上报，等骑手点一次「上报今天的数据给站长」", color = SubText, fontSize = 12.sp)
+                      } else {
+                          riders.take(5).forEachIndexed { i, r ->
+                              Row(
+                                  Modifier.fillMaxWidth().clickable { onClick(r) }.padding(vertical = 7.dp),
+                                  verticalAlignment = Alignment.CenterVertically
+                              ) {
+                                  Text("${i + 1}", color = if (i == 0) Orange else SubText, fontSize = 13.sp,
+                                      modifier = Modifier.width(22.dp))
+                                  Text(r.name, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f),
+                                      maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                  Text(r.orders.toString() + " 单", color = SubText, fontSize = 12.sp,
+                                      modifier = Modifier.padding(end = 10.dp))
+                                  Text("¥" + String.format("%.0f", r.earned), color = Orange, fontSize = 14.sp,
+                                      fontWeight = FontWeight.SemiBold)
+                              }
+                          }
+                      }
+                  }
+                  if (msg.isNotEmpty()) {
+                      Text(msg, color = RedC, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 20.dp))
+                  }
+                  Spacer(Modifier.height(20.dp))
+              }
+          }
+
+          @Composable
+          fun MiniStat(title: String, value: String, color: Color, modifier: Modifier = Modifier) {
+              Column(modifier.padding(6.dp).background(CardDark, RoundedCornerShape(14.dp)).padding(12.dp)) {
+                  Text(title, color = SubText, fontSize = 11.sp)
+                  Text(value, color = color, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+              }
+          }
+
+          @Composable
+          fun RidersPage(riders: List<Rider>, msg: String, onClick: (Rider) -> Unit) {
+              if (riders.isEmpty()) {
+                  Column(Modifier.fillMaxSize().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                      Spacer(Modifier.height(40.dp))
+                      Text(msg.ifEmpty { "还没有骑手在上报" }, color = SubText, fontSize = 13.sp)
+                      Spacer(Modifier.height(8.dp))
+                      Text("已经连上仓库了，等骑手在 iPhone 上点「上报今天的数据给站长」", color = SubText,
+                          fontSize = 11.sp)
+                  }
+              } else {
+                  LazyColumn(Modifier.fillMaxSize()) {
+                      items(riders) { r ->
+                          CardBox {
+                              Row(Modifier.fillMaxWidth().clickable { onClick(r) },
+                                  verticalAlignment = Alignment.CenterVertically) {
+                                  Column(Modifier.weight(1f)) {
+                                      Row(verticalAlignment = Alignment.CenterVertically) {
+                                          Box(Modifier.size(7.dp).background(
+                                              if (r.running) GreenC else Color(0xFF4A4A52), RoundedCornerShape(4.dp)))
+                                          Spacer(Modifier.width(6.dp))
+                                          Text(r.name, color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                      }
+                                      Spacer(Modifier.height(3.dp))
+                                      Text(
+                                          (if (r.running) "在跑 · " + onlineText(r.onlineSeconds) else "离线") +
+                                              " · " + agoText(r.updatedAt),
+                                          color = SubText, fontSize = 11.sp
+                                      )
+                                  }
+                                  Column(horizontalAlignment = Alignment.End) {
+                                      Text("¥" + String.format("%.1f", r.earned), color = Orange, fontSize = 19.sp,
+                                          fontWeight = FontWeight.Bold)
+                                      Text(r.orders.toString() + " 单", color = SubText, fontSize = 12.sp)
+                                  }
+                              }
+                              Spacer(Modifier.height(8.dp))
+                              LinearProgressIndicator(progress = r.progress, modifier = Modifier.fillMaxWidth(),
+                                  color = if (r.reached) GreenC else Orange)
+                              Spacer(Modifier.height(4.dp))
+                              Text(
+                                  if (r.reached) "已完成今天 ¥" + String.format("%.0f", r.target)
+                                  else "还差 ¥" + String.format("%.1f", (r.target - r.earned).coerceAtLeast(0.0)) +
+                                      " · 里程 " + String.format("%.1f", r.km) + " km",
+                                  color = if (r.reached) GreenC else SubText, fontSize = 11.sp
+                              )
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun DetailPage(r: Rider) {
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  CardBox {
+                      Text("预计收入", color = SubText, fontSize = 12.sp)
+                      Text("¥" + String.format("%.2f", r.earned), color = Orange, fontSize = 38.sp,
+                          fontWeight = FontWeight.Bold)
+                      Text("已入账 ¥" + String.format("%.2f", r.booked) + " · ${r.orders} 单 · 均单 ¥" +
+                          String.format("%.1f", r.perOrder), color = SubText, fontSize = 12.sp)
+                  }
+                  Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                      MiniStat("状态", if (r.running) "在跑" else "离线", if (r.running) GreenC else SubText, Modifier.weight(1f))
+                      MiniStat("在线", onlineText(r.onlineSeconds), Color.White, Modifier.weight(1f))
+                      MiniStat("里程", String.format("%.1f km", r.km), Color.White, Modifier.weight(1f))
+                  }
+                  CardBox {
+                      Text("今日路线", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(8.dp))
+                      if (r.points.size < 2) {
+                          Box(Modifier.fillMaxWidth().height(160.dp), contentAlignment = Alignment.Center) {
+                              Text("还没传轨迹点（骑手点一次「上报」就会带上今天的路线）", color = SubText,
+                                  fontSize = 11.sp)
+                          }
+                      } else {
+                          TrackCanvas(r.points, r.stops)
+                      }
+                  }
+                  CardBox {
+                      Text("停留", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(4.dp))
+                      if (r.stops.isEmpty()) {
+                          Text("没有停留记录", color = SubText, fontSize = 12.sp)
+                      } else {
+                          r.stops.reversed().take(10).forEach { s ->
+                              Row(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                  horizontalArrangement = Arrangement.SpaceBetween) {
+                                  Text("%.4f, %.4f".format(s.lat, s.lon), color = Color.White, fontSize = 12.sp)
+                                  Text(s.minutes.toString() + " 分钟", color = BlueC, fontSize = 12.sp)
+                              }
+                          }
+                      }
+                  }
+                  Spacer(Modifier.height(20.dp))
+              }
+          }
+
+          @Composable
+          fun TrackCanvas(pts: List<Pair<Double, Double>>, stops: List<Stop>) {
+              Canvas(Modifier.fillMaxWidth().height(200.dp)
+                  .background(Color(0xFF111417), RoundedCornerShape(12.dp))) {
+                  if (pts.size < 2) return@Canvas
+                  val minLat = pts.minOf { it.first }
+                  val maxLat = pts.maxOf { it.first }
+                  val minLon = pts.minOf { it.second }
+                  val maxLon = pts.maxOf { it.second }
+                  val dLat = (maxLat - minLat).coerceAtLeast(1e-5)
+                  val dLon = (maxLon - minLon).coerceAtLeast(1e-5)
+                  val pad = 18f
+                  fun x(lon: Double) = pad + ((lon - minLon) / dLon).toFloat() * (size.width - pad * 2)
+                  fun y(lat: Double) = size.height - pad - ((lat - minLat) / dLat).toFloat() * (size.height - pad * 2)
+                  val path = Path()
+                  path.moveTo(x(pts[0].second), y(pts[0].first))
+                  for (p in pts.drop(1)) path.lineTo(x(p.second), y(p.first))
+                  drawPath(path, Orange, style = Stroke(width = 6f, cap = StrokeCap.Round))
+                  stops.forEach { s ->
+                      drawCircle(BlueC, radius = 9f, center = Offset(x(s.lon), y(s.lat)))
+                      drawCircle(Color.White, radius = 4f, center = Offset(x(s.lon), y(s.lat)))
+                  }
+                  drawCircle(Orange, radius = 9f, center = Offset(x(pts.last().second), y(pts.last().first)))
+              }
+          }
+
+          @Composable
+          fun MonitorPage(ctx: android.content.Context, onRefresh: () -> Unit) {
+              var tick by remember { mutableStateOf(0L) }
+              var granted by remember { mutableStateOf(Usage.hasPermission(ctx)) }
+              var devName by remember { mutableStateOf(Settings.name) }
+              var sending by remember { mutableStateOf(false) }
+              var placeMsg by remember { mutableStateOf("") }
+              val scope = rememberCoroutineScope()
+
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      delay(1000)
+                      tick = System.currentTimeMillis()
+                      granted = Usage.hasPermission(ctx)
+                  }
+              }
+
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  Spacer(Modifier.height(8.dp))
+                  if (!granted) {
+                      CardBox {
+                          Text("还差一步", color = RedC, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                          Text("要看「现在在用哪个应用」，得给它「使用情况访问权限」。", color = SubText, fontSize = 11.sp)
+                          Spacer(Modifier.height(10.dp))
+                          Button(onClick = {
+                              try {
+                                  ctx.startActivity(
+                                      android.content.Intent(android.provider.Settings.ACTION_USAGE_ACCESS_SETTINGS)
+                                          .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                  )
+                              } catch (_: Exception) {
+                              }
+                          }, colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
+                              Text("去打开权限", color = Color.Black, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                          }
+                      }
+                  }
+                  CardBox {
+                      Text("现在", color = SubText, fontSize = 12.sp)
+                      Text(
+                          when {
+                              !Usage.interactive -> "屏幕黑着"
+                              !Usage.unlocked -> "锁屏了"
+                              Usage.currentApp.isEmpty() -> "刚开机，等一下"
+                              else -> Usage.currentApp
+                          },
+                          color = if (Usage.interactive && Usage.unlocked) Color.White else SubText,
+                          fontSize = 28.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis
+                      )
+                      Text(
+                          if (Usage.interactive && Usage.unlocked)
+                              "手机亮着 · 已解锁" + (if (Usage.currentApp.isNotEmpty()) " · 这一轮 " + Usage.currentMinutes() + " 分钟" else "")
+                          else "手机没在用",
+                          color = if (Usage.interactive && Usage.unlocked) GreenC else SubText, fontSize = 11.sp
+                      )
+                  }
+                  Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                      MiniStat("亮屏", durText(Usage.screenSeconds), Color.White, Modifier.weight(1f))
+                      MiniStat("手机在手", durText(Usage.onPhoneSeconds), Orange, Modifier.weight(1f))
+                      MiniStat("应用数", Usage.apps.size.toString(), SubText, Modifier.weight(1f))
+                  }
+                  CardBox {
+                      Text("今天用得最多的", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(6.dp))
+                      val list = Usage.top(8)
+                      if (list.isEmpty()) {
+                          Text("还没有数据，等几十秒", color = SubText, fontSize = 12.sp)
+                      } else {
+                          val max = list.first().seconds.coerceAtLeast(1)
+                          list.forEachIndexed { i, a ->
+                              Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                                  Row(verticalAlignment = Alignment.CenterVertically) {
+                                      Text(a.app, color = Color.White, fontSize = 13.sp,
+                                          modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                      Text(durText(a.seconds), color = if (i == 0) Orange else SubText, fontSize = 12.sp)
+                                  }
+                                  Spacer(Modifier.height(4.dp))
+                                  Box(Modifier.fillMaxWidth().height(4.dp).background(Color(0xFF26262C), RoundedCornerShape(2.dp))) {
+                                      Box(
+                                          Modifier.fillMaxWidth((a.seconds.toFloat() / max.toFloat()).coerceIn(0.03f, 1f))
+                                              .height(4.dp)
+                                              .background(if (i == 0) Orange else BlueC, RoundedCornerShape(2.dp))
+                                      )
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  CardBox {
+                      Text("自动报备的地点", color = SubText, fontSize = 12.sp)
+                      Text(
+                          if (Share.placeName.isNotEmpty()) "现在在「" + Share.placeName + "」"
+                          else if (Share.lat != 0.0) "现在 " + "%.4f, %.4f".format(Share.lat, Share.lon) + " · 不在设定地点"
+                          else "还没定位，等一会儿",
+                          color = if (Share.placeName.isNotEmpty()) GreenC else SubText, fontSize = 11.sp
+                      )
+                      Spacer(Modifier.height(8.dp))
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          listOf("家", "公司", "站点").forEach { nm ->
+                              OutlinedButton(onClick = {
+                                  Share.load(ctx)
+                                  placeMsg = Share.putPlace(ctx, nm)
+                              }, modifier = Modifier.weight(1f)) {
+                                  Text("设" + nm, color = Color.White, fontSize = 11.sp)
+                              }
+                          }
+                      }
+                      if (placeMsg.isNotEmpty()) {
+                          Spacer(Modifier.height(6.dp))
+                          Text(placeMsg, color = Orange, fontSize = 10.sp)
+                      }
+                      Spacer(Modifier.height(4.dp))
+                      Text("进出这些点（200 米内）会自动记一条，苹果端「动态」里能看到", color = SubText, fontSize = 9.sp)
+                  }
+
+                  CardBox {
+                      Text("回传给苹果端", color = SubText, fontSize = 12.sp)
+                      Text("写进仓库 usage/" + devName + ".json，iPhone 那边直接读", color = SubText, fontSize = 10.sp)
+                      Spacer(Modifier.height(8.dp))
+                      OutlinedTextField(devName, { devName = it }, label = { Text("这台手机叫什么", fontSize = 11.sp) },
+                          modifier = Modifier.fillMaxWidth(), singleLine = true)
+                      Spacer(Modifier.height(8.dp))
+                      Button(onClick = {
+                          Settings.saveName(ctx, devName)
+                          scope.launch {
+                              sending = true
+                              Usage.lastMsg = Api.uploadUsage()
+                              Usage.lastUploadAt = System.currentTimeMillis()
+                              sending = false
+                          }
+                      }, colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
+                          Text(if (sending) "传着呢…" else "回传一次", color = Color.Black, fontSize = 13.sp)
+                      }
+                      Spacer(Modifier.height(6.dp))
+                      Text(
+                          if (Usage.lastMsg.isEmpty()) "还没回传过（每 3 分钟自动传一次，设置里可关）"
+                          else Usage.lastMsg + " · " + agoText(Usage.lastUploadAt),
+                          color = if (Usage.lastMsg.startsWith("已回传")) GreenC else SubText, fontSize = 11.sp
+                      )
+                  }
+                  Spacer(Modifier.height(20.dp))
+              }
+          }
+
+          fun durText(sec: Long): String {
+              if (sec <= 0) return "0 分"
+              val h = sec / 3600
+              val m = (sec % 3600) / 60
+              return if (h > 0) "$h 小时 $m 分" else "$m 分"
+          }
+
+          @Composable
+          fun SharePage(ctx: android.content.Context) {
+              var list by remember { mutableStateOf<List<ShareDevice>>(emptyList()) }
+              var err by remember { mutableStateOf("") }
+              var tick by remember { mutableStateOf(0L) }
+              var placeMsg by remember { mutableStateOf("") }
+
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      try {
+                          list = Api.listShares()
+                          err = ""
+                      } catch (e: Exception) {
+                          err = e.message ?: "读不到"
+                      }
+                      tick = System.currentTimeMillis()
+                      delay(15000)
+                  }
+              }
+
+              val mine = Settings.name
+              val others = list.filter { it.name != mine }
+              val rows = remember(list, tick) {
+                  val out = mutableListOf<Triple<Long, String, String>>()
+                  list.forEach { d ->
+                      if (d.name != mine) {
+                          d.events.forEach { e ->
+                              out.add(
+                                  Triple(
+                                      e.t, e.title,
+                                      d.name + " · " + (if (d.place.isEmpty()) e.detail else "在「" + d.place + "」")
+                                  )
+                              )
+                          }
+                      }
+                  }
+                  Share.events.forEach { o ->
+                      val title = o.optString("title")
+                      val detail = if (Share.placeName.isEmpty()) o.optString("detail") else "在「" + Share.placeName + "」"
+                      out.add(Triple(o.optLong("t"), title, "我 · " + detail))
+                  }
+                  out.sortByDescending { it.first }
+                  out.take(30)
+              }
+
+              Column(
+                  Modifier.fillMaxSize().background(Color.White).verticalScroll(rememberScrollState())
+              ) {
+                  // 顶部：小头像 + 名字
+                  Row(
+                      Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      Box(Modifier.size(38.dp).background(Color.White, RoundedCornerShape(999.dp)), contentAlignment = Alignment.Center) {
+                          Box(Modifier.size(22.dp).background(Color(0xFF1A1A1C), RoundedCornerShape(999.dp)), contentAlignment = Alignment.Center) {
+                              Text("· ·", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Black)
+                          }
+                      }
+                      Spacer(Modifier.width(9.dp))
+                      Column(Modifier.weight(1f)) {
+                          Text("滴答", color = Color(0xFF1A1A1C), fontSize = 14.sp, fontWeight = FontWeight.Black)
+                          Text("今天 · 自动报备", color = Color(0x8C1A1A1C), fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
+                      }
+                      Box(
+                          Modifier.background(Color.White, RoundedCornerShape(999.dp))
+                              .clickable {
+                                  ctx.startService(android.content.Intent(ctx, AdminService::class.java))
+                                  placeMsg = "正在传一次位置…"
+                              }
+                              .padding(horizontal = 12.dp, vertical = 6.dp)
+                      ) {
+                          Text("同步", color = Color(0xFF1A1A1C), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                      }
+                  }
+
+                  // 大标题
+                  Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp)) {
+                      Text(
+                          if (Share.placeName.isNotEmpty()) "我在「" + Share.placeName + "」" else "我在外面",
+                          color = Color(0xFF1A1A1C), fontSize = 30.sp, fontWeight = FontWeight.Black,
+                          maxLines = 2, overflow = TextOverflow.Ellipsis
+                      )
+                      Text(
+                          if (Share.lat == 0.0) "还没定位，等一下就好"
+                          else "位置每 90 秒自动同步 · " + (if (others.isEmpty()) "还没别人加入" else others.size.toString() + " 台设备一起看"),
+                          color = Color(0x991A1A1C), fontSize = 11.sp, fontWeight = FontWeight.SemiBold
+                      )
+                  }
+
+                  // 设地点
+                  Row(
+                      Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp)
+                  ) {
+                      listOf("家", "公司", "站点").forEach { nm ->
+                          Box(
+                              Modifier.weight(1f).background(Color.White, RoundedCornerShape(14.dp))
+                                  .border(1.dp, Color(0xFFE9E9EE), RoundedCornerShape(14.dp))
+                                  .clickable {
+                                      Share.load(ctx)
+                                      placeMsg = Share.putPlace(ctx, nm)
+                                  }.padding(vertical = 9.dp),
+                              contentAlignment = Alignment.Center
+                          ) {
+                              Text("设" + nm, color = Color(0xFF1A1A1C), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                          }
+                      }
+                  }
+
+                  if (placeMsg.isNotEmpty()) {
+                      Text(placeMsg, color = Color(0xCC4A3B00), fontSize = 10.sp,
+                          modifier = Modifier.padding(horizontal = 18.dp))
+                      Spacer(Modifier.height(6.dp))
+                  }
+
+                  if (rows.isEmpty()) {
+                      Column(
+                          Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                              .background(Color.White, RoundedCornerShape(22.dp))
+                              .border(1.dp, Color(0xFFEDEDF1), RoundedCornerShape(22.dp)).padding(14.dp)
+                      ) {
+                          Text(if (err.isEmpty()) "还没有报备" else err, color = Color(0xFF1A1A1C), fontSize = 15.sp, fontWeight = FontWeight.Black)
+                          Text("设好家 / 公司 / 站点，进出 200 米自动记一条", color = SubText, fontSize = 11.sp)
+                      }
+                  }
+
+                  rows.forEach { r ->
+                      SurfaceCard(r.second, r.third, agoText(r.first), r.third.contains("在「"))
+                  }
+
+                  others.forEach { d ->
+                      Row(
+                          Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
+                              .background(Color.White, RoundedCornerShape(22.dp))
+                              .border(1.dp, Color(0xFFEDEDF1), RoundedCornerShape(22.dp)).padding(12.dp),
+                          verticalAlignment = Alignment.CenterVertically
+                      ) {
+                          Box(
+                              Modifier.size(9.dp).background(
+                                  if (System.currentTimeMillis() - d.updatedAt < 300000) GreenC else Color(0xFFB4B4BB),
+                                  RoundedCornerShape(999.dp)
+                              )
+                          )
+                          Spacer(Modifier.width(10.dp))
+                          Column(Modifier.weight(1f)) {
+                              Text(d.name, color = Color(0xFF1A1A1C), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                              Text(
+                                  (if (d.place.isEmpty()) "位置未知" else "在「" + d.place + "」") +
+                                      (if (d.using) " · 在用 " + d.currentApp else ""),
+                                  color = SubText, fontSize = 10.sp
+                              )
+                          }
+                          Text(agoText(d.updatedAt), color = SubText, fontSize = 9.sp)
+                      }
+                  }
+
+                  Spacer(Modifier.height(10.dp))
+                  Box(
+                      Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                          .background(Color(0xFFF7DC3D), RoundedCornerShape(18.dp))
+                          .clickable {
+                              ctx.startService(android.content.Intent(ctx, AdminService::class.java))
+                              placeMsg = "正在传一次位置…"
+                          }
+                          .padding(vertical = 12.dp),
+                      contentAlignment = Alignment.Center
+                  ) {
+                      Text("同步一下", color = Color(0xFF1A1A1C), fontSize = 13.sp, fontWeight = FontWeight.Black)
+                  }
+                  Spacer(Modifier.height(18.dp))
+              }
+          }
+
+          @Composable
+          fun SurfaceCard(title: String, detail: String, ago: String, hot: Boolean) {
+              Row(
+                  Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp)
+                      .background(Color.White, RoundedCornerShape(22.dp))
+                      .border(1.dp, Color(0xFFEDEDF1), RoundedCornerShape(22.dp)).padding(13.dp),
+                  verticalAlignment = Alignment.Top
+              ) {
+                  Box(
+                      Modifier.size(42.dp).background(
+                          if (hot) Color(0x24856BE8) else Color(0xFFEFEFF2), RoundedCornerShape(13.dp)
+                      ),
+                      contentAlignment = Alignment.Center
+                  ) {
+                      Text(if (hot) "◎" else "▣", color = if (hot) Color(0xFF5B43C9) else SubText, fontSize = 16.sp)
+                  }
+                  Spacer(Modifier.width(10.dp))
+                  Column(Modifier.weight(1f)) {
+                      Text(title, color = Color(0xFF1A1A1C), fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                      Text(detail, color = SubText, fontSize = 10.sp)
+                  }
+                  Text(ago, color = SubText, fontSize = 9.sp)
+              }
+          }
+
+          @Composable
+          fun AccountCard(ctx: android.content.Context, onSaved: () -> Unit) {
+              val logged = Settings.token.isNotEmpty()
+              val scope = rememberCoroutineScope()
+              CardBox {
+                  Text("账号", color = SubText, fontSize = 12.sp)
+                  Spacer(Modifier.height(6.dp))
+                  if (logged) {
+                      Text("● 已登录 GitHub", color = GreenC, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                      Spacer(Modifier.height(4.dp))
+                      Text("两台滴答已经绑在一起，打开就同步，不用再填东西", color = SubText, fontSize = 11.sp)
+                  } else {
+                      Text("○ 还没登录", color = Orange, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                      Spacer(Modifier.height(4.dp))
+                      Text("登录一次，以后打开自动连（不用 token、不用扫码）", color = SubText, fontSize = 11.sp)
+                      Spacer(Modifier.height(10.dp))
+                      if (GitHubLogin.busy) {
+                          if (GitHubLogin.code.isNotEmpty()) {
+                              Text(GitHubLogin.code, color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold)
+                              Spacer(Modifier.height(4.dp))
+                          }
+                          Text(GitHubLogin.msg, color = SubText, fontSize = 11.sp)
+                          Spacer(Modifier.height(8.dp))
+                          Button(onClick = { GitHubLogin.openBrowser(ctx) },
+                              colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB))) {
+                              Text("打开授权页", color = Color.White, fontSize = 12.sp)
+                          }
+                      } else {
+                          Text(GitHubLogin.msg, color = SubText, fontSize = 11.sp)
+                          Spacer(Modifier.height(8.dp))
+                          Button(onClick = {
+                              scope.launch {
+                                  GitHubLogin.start(ctx)
+                                  if (GitHubLogin.done) onSaved()
+                              }
+                          }, colors = ButtonDefaults.buttonColors(containerColor = GreenC)) {
+                              Text("用 GitHub 账号登录", color = Color.Black, fontSize = 13.sp)
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun SettingsPage(ctx: android.content.Context, onSaved: () -> Unit, onAutoChange: (Boolean) -> Unit) {
+              var token by remember { mutableStateOf(Settings.token) }
+              var autoOn by remember { mutableStateOf(Settings.auto) }
+              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                  Spacer(Modifier.height(8.dp))
+                  AccountCard(ctx, onSaved)
+                  CardBox {
+                      Text("连接状态", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(4.dp))
+                      Text(if (Feed.error.isEmpty()) "● 已连接" else "○ 正在重连", color = if (Feed.error.isEmpty()) GreenC else RedC,
+                          fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                      Spacer(Modifier.height(4.dp))
+                      Text("仓库 " + Settings.repo + " · 不用填任何东西，打开就在连", color = SubText, fontSize = 11.sp)
+                      Spacer(Modifier.height(10.dp))
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text("后台一直连（每 10 秒）", color = Color.White, fontSize = 13.sp,
+                              modifier = Modifier.weight(1f))
+                          Switch(checked = autoOn, onCheckedChange = {
+                              autoOn = it
+                              Settings.setAuto(ctx, it)
+                              onAutoChange(it)
+                          })
+                      }
+                  }
+                  CardBox {
+                      Text("token（可以不填）", color = SubText, fontSize = 12.sp)
+                      Text("看数据完全不需要。只有以后要写回仓库才用得上，留空就行。", color = SubText,
+                          fontSize = 11.sp)
+                      Spacer(Modifier.height(8.dp))
+                      OutlinedTextField(token, { token = it }, label = { Text("GitHub token（可留空）", fontSize = 11.sp) },
+                          modifier = Modifier.fillMaxWidth(), singleLine = true)
+                      Spacer(Modifier.height(10.dp))
+                      Button(onClick = {
+                          Settings.saveToken(ctx, token)
+                          onSaved()
+                      }, colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
+                          Text("保存", color = Color.Black, fontSize = 13.sp)
+                      }
+                  }
+                  CardBox {
+                      Text("怎么用", color = SubText, fontSize = 12.sp)
+                      Spacer(Modifier.height(6.dp))
+                      Text(
+                          "1. 骑手在 iPhone 上点「上报今天的数据给站长」。\n" +
+                              "2. 这里每 10 秒自己拉一次，不用点刷新。\n" +
+                              "3. 点任意一个人能看今天的路线和停留。",
+                          color = SubText, fontSize = 11.sp
+                      )
+                  }
+                  Spacer(Modifier.height(20.dp))
+              }
+          }
+
+          K_MAIN
+          cat > app/src/main/java/com/example/didaadmin/ChatPage.kt <<'K_CHAT'
+          package com.example.didaadmin
+
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.lazy.rememberLazyListState
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.Text
+          import androidx.compose.material3.TextField
+          import androidx.compose.material3.TextFieldDefaults
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          private val ChatCard = Color(0xFF16161A)
+          private val MyBubble = Color(0xFFFF8A1F)
+          private val HisBubble = Color(0xFF26262C)
+
+          private fun hhmm(ts: Long): String {
+              if (ts <= 0) return ""
+              return SimpleDateFormat("HH:mm", Locale.CHINA).format(Date(ts))
+          }
+
+          @Composable
+          fun ChatPage(riders: List<Rider>) {
+              val scope = rememberCoroutineScope()
+              var msgs by remember { mutableStateOf<List<ChatMsg>>(emptyList()) }
+              var riderReadTs by remember { mutableStateOf(0L) }
+              var bossReadTs by remember { mutableStateOf(0L) }
+              var input by remember { mutableStateOf("") }
+              var note by remember { mutableStateOf("") }
+              var loading by remember { mutableStateOf(true) }
+              val listState = rememberLazyListState()
+
+              val rider = riders.firstOrNull()
+
+              suspend fun sync() {
+                  try {
+                      val d = Api.loadChat()
+                      msgs = d.msgs
+                      riderReadTs = d.riderReadTs
+                      bossReadTs = d.bossReadTs
+                      note = ""
+                      // 看到骑士的新消息就写回执，骑士端会显示“已读”
+                      if (d.lastRiderTs > d.bossReadTs) {
+                          Api.markBossRead(d.lastRiderTs)
+                          bossReadTs = d.lastRiderTs
+                      }
+                  } catch (e: Exception) {
+                      note = "连不上仓库，稍后自动重试"
+                  }
+                  loading = false
+              }
+
+              LaunchedEffect(Unit) { sync() }
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      delay(7000)
+                      sync()
+                  }
+              }
+              LaunchedEffect(msgs.size) {
+                  if (msgs.isNotEmpty()) listState.animateScrollToItem(msgs.size - 1)
+              }
+
+              Column(Modifier.fillMaxSize()) {
+                  // 骑士状态条
+                  Row(
+                      Modifier.fillMaxWidth().background(ChatCard, RoundedCornerShape(16.dp))
+                          .padding(horizontal = 14.dp, vertical = 11.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      Box(
+                          Modifier.size(9.dp).background(
+                              if (rider != null && rider.running) GreenC else SubText,
+                              RoundedCornerShape(9.dp)
+                          )
+                      )
+                      Spacer(Modifier.width(9.dp))
+                      Column(Modifier.weight(1f)) {
+                          Text(
+                              rider?.name ?: "还没有骑士上报",
+                              color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold
+                          )
+                          Text(
+                              if (rider == null) "让骑士在 App 里点一次上报"
+                              else (if (rider.running) "跑单中" else "没在跑") +
+                                  " · 今日 " + rider.orders + " 单 · ¥" + String.format(Locale.CHINA, "%.2f", rider.earned),
+                              color = SubText, fontSize = 11.sp
+                          )
+                      }
+                      Text(if (loading) "连接中" else "● 在线", color = if (loading) SubText else GreenC, fontSize = 10.sp)
+                  }
+
+                  Spacer(Modifier.height(8.dp))
+
+                  if (msgs.isEmpty()) {
+                      Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                          Text("还没有聊过。说一句会直接推到骑士手机上。", color = SubText, fontSize = 12.sp)
+                      }
+                  } else {
+                      LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
+                          items(msgs, key = { it.id + it.ts }) { m ->
+                              val mine = m.from == "boss"
+                              Column(
+                                  Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                  horizontalAlignment = if (mine) Alignment.End else Alignment.Start
+                              ) {
+                                  Row(verticalAlignment = Alignment.Bottom) {
+                                      Text(if (mine) "站长" else (rider?.name ?: "骑士"), color = SubText, fontSize = 10.sp)
+                                      Spacer(Modifier.width(6.dp))
+                                      Text(hhmm(m.ts), color = SubText, fontSize = 10.sp)
+                                  }
+                                  Spacer(Modifier.height(3.dp))
+                                  Box(
+                                      Modifier
+                                          .widthIn(max = 280.dp)
+                                          .background(if (mine) MyBubble else HisBubble, RoundedCornerShape(14.dp))
+                                          .padding(horizontal = 12.dp, vertical = 9.dp)
+                                  ) {
+                                      Text(
+                                          m.text,
+                                          color = if (mine) Color(0xFF1A1A1C) else Color.White,
+                                          fontSize = 14.sp
+                                      )
+                                  }
+                                  if (mine) {
+                                      val read = riderReadTs >= m.ts
+                                      Text(
+                                          if (read) "已读" else "未读",
+                                          color = if (read) GreenC else SubText,
+                                          fontSize = 10.sp,
+                                          modifier = Modifier.padding(top = 2.dp, end = 2.dp)
+                                      )
+                                  }
+                              }
+                          }
+                      }
+                  }
+
+                  if (note.isNotEmpty()) {
+                      Text(note, color = RedC, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp))
+                  }
+
+                  Row(
+                      Modifier.fillMaxWidth().padding(top = 6.dp),
+                      verticalAlignment = Alignment.CenterVertically
+                  ) {
+                      TextField(
+                          value = input,
+                          onValueChange = { input = it },
+                          placeholder = { Text("跟骑士说点什么", color = SubText, fontSize = 13.sp) },
+                          modifier = Modifier.weight(1f).background(ChatCard, RoundedCornerShape(22.dp)),
+                          colors = TextFieldDefaults.colors(
+                              focusedContainerColor = ChatCard,
+                              unfocusedContainerColor = ChatCard,
+                              focusedIndicatorColor = Color.Transparent,
+                              unfocusedIndicatorColor = Color.Transparent,
+                              focusedTextColor = Color.White,
+                              unfocusedTextColor = Color.White
+                          ),
+                          maxLines = 3
+                      )
+                      Spacer(Modifier.width(8.dp))
+                      Box(
+                          Modifier
+                              .background(if (input.isBlank()) Color(0xFF2A2A30) else Orange, RoundedCornerShape(22.dp))
+                              .clickable {
+                                  if (input.isBlank()) return@clickable
+                                  val t = input
+                                  input = ""
+                                  scope.launch {
+                                      val r = Api.sendChat(t)
+                                      note = if (r == "已发送") "" else r
+                                      sync()
+                                  }
+                              }
+                              .padding(horizontal = 18.dp, vertical = 12.dp)
+                      ) {
+                          Text("发送", color = if (input.isBlank()) SubText else Color(0xFF1A1A1C),
+                              fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                      }
+                  }
+                  Spacer(Modifier.height(6.dp))
+              }
+          }
+          K_CHAT
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: build debug apk
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DidaAdminAPK
+          path: app/build/outputs/apk/debug/app-debug.apk
