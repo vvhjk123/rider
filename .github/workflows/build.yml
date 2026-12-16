@@ -282,6 +282,13 @@ jobs:
                   self.sessionOrders = 0
                   self.orders = orders
                   startDate = Date()
+                  // 记住“正在上班”，App 被杀掉再打开不用重新点
+                  let ud = UserDefaults.standard
+                  ud.set(true, forKey: "run.active")
+                  ud.set(startDate.timeIntervalSince1970, forKey: "run.startAt")
+                  ud.set(basePrice, forKey: "run.basePrice")
+                  ud.set(ordersPerHour, forKey: "run.ordersPerHour")
+                  ud.set(targetIncome, forKey: "run.targetIncome")
 
                   let attributes = RiderAttributes(startDate: startDate,
                                                    basePrice: basePrice,
@@ -347,6 +354,74 @@ jobs:
                   Task { await push() }
               }
 
+              /// App 重开 / 回到前台：如果之前是上班状态，直接把实时活动接回来，不用再点上班
+              func restoreIfRunning() async {
+                  guard #available(iOS 16.2, *) else { return }
+                  let ud = UserDefaults.standard
+                  guard ud.bool(forKey: "run.active") else { return }
+
+                  if isRunning, activity != nil {
+                      earned = recalc()
+                      await push()
+                      return
+                  }
+
+                  let p = ud.double(forKey: "run.basePrice")
+                  let s = ud.double(forKey: "run.ordersPerHour")
+                  let t = ud.double(forKey: "run.targetIncome")
+                  if p > 0 { basePrice = p }
+                  if s > 0 { ordersPerHour = s }
+                  if t > 0 { targetIncome = t }
+                  let stamp = ud.double(forKey: "run.startAt")
+                  startDate = stamp > 0 ? Date(timeIntervalSince1970: stamp) : Date()
+
+                  if let live = Activity<RiderAttributes>.activities.first {
+                      activity = live
+                      isRunning = true
+                      SilentKeeper.shared.start()
+                      AudioKeepAlive.shared.attachObservers()
+                      LocationKeeper.shared.start()
+                      scheduleRefresh()
+                      earned = recalc()
+                      lastEvent = "已恢复上班状态 " + timeText(Date())
+                      await push()
+                      return
+                  }
+
+                  // 系统把实时活动收掉了，按原来的开始时间重建，金额接着涨
+                  guard ActivityAuthorizationInfo().areActivitiesEnabled else {
+                      isRunning = false
+                      return
+                  }
+                  let attributes = RiderAttributes(startDate: startDate,
+                                                   basePrice: basePrice,
+                                                   ordersPerHour: ordersPerHour)
+                  let state = RiderAttributes.ContentState(
+                      earned: recalc(),
+                      booked: Double(sessionOrders) * basePrice,
+                      orders: orders,
+                      targetIncome: targetIncome,
+                      phase: phaseName(Date()),
+                      updatedAt: .now
+                  )
+                  do {
+                      activity = try Activity.request(attributes: attributes,
+                                                      content: .init(state: state, staleDate: nil),
+                                                      pushType: nil)
+                      isRunning = true
+                      SilentKeeper.shared.start()
+                      AudioKeepAlive.shared.attachObservers()
+                      LocationKeeper.shared.start()
+                      scheduleRefresh()
+                      earned = recalc()
+                      lastEvent = "已恢复上班状态 " + timeText(Date())
+                      await push()
+                  } catch {
+                      isRunning = false
+                      lastError = "恢复实时活动失败：" + String(describing: error)
+                  }
+              }
+
               /// 打开 App 时立刻对齐一次
               func refreshNow() {
                   guard isRunning else { return }
@@ -384,7 +459,12 @@ jobs:
               }
 
               func stop() async {
-                  guard #available(iOS 16.2, *), let activity else { return }
+                  UserDefaults.standard.set(false, forKey: "run.active")
+                  UserDefaults.standard.removeObject(forKey: "run.startAt")
+                  guard #available(iOS 16.2, *), let activity else {
+                      isRunning = false
+                      return
+                  }
                   refreshTask?.cancel()
                   refreshTask = nil
                   await activity.end(nil, dismissalPolicy: .immediate)
@@ -5047,6 +5127,7 @@ jobs:
               @AppStorage("targetIncome") private var targetIncome: Double = 180
               @State private var showTotalSheet = false
               @State private var showTargetSheet = false
+              @Environment(\.scenePhase) private var scenePhase
 
               private var isWorking: Bool { manager.isRunning }
 
@@ -5073,8 +5154,14 @@ jobs:
                       .background(Color.white)
                       .toolbar(.hidden, for: .navigationBar)
                       .onAppear {
+                          Task { await manager.restoreIfRunning() }
                           manager.rolloverIfNeeded()
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
+                      }
+                      .onChange(of: scenePhase) { phase in
+                          if phase == .active {
+                              Task { await manager.restoreIfRunning() }
+                          }
                       }
                       .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
@@ -5110,7 +5197,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v11.4 · 本地版")
+                          Text("v11.6 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
