@@ -2428,7 +2428,13 @@ jobs:
           gradle-version: '8.5'
 
       - name: build debug apk
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          gradle assembleDebug --no-daemon --console=plain --stacktrace > build.log 2>&1 || true
+          echo '=== errors ==='
+          grep -nE '^e: |error:|Unresolved reference|What went wrong' build.log | head -40 || true
+          echo '=== tail ==='
+          tail -30 build.log
+          grep -q 'BUILD SUCCESSFUL' build.log
 
       - uses: actions/upload-artifact@v4
         with:
