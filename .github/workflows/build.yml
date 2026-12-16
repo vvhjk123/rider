@@ -80,6 +80,8 @@ jobs:
               private var startDate = Date()
               /// 今天之前几段已经在线多少秒（中途休息不算，回来后接着往上加）
               private var accumSeconds: Double = UserDefaults.standard.double(forKey: "run.accumSeconds")
+              /// 今天已确定的金额（手填的总额直接顶掉它，不再跟之前的推算相加）
+              private var dayBase: Double = UserDefaults.standard.double(forKey: "run.dayBase")
               private var basePrice: Double = 2.5
               private var ordersPerHour: Double = 6
               private var targetIncome: Double = 180
@@ -124,15 +126,21 @@ jobs:
                   basePrice
               }
 
-              /// 按时间推算的在途收入：一直在涨
-              private func timeAccrued() -> Double {
+              /// 这一小段（这次签到以来）按时间推算出来的钱
+              private func segAccrued() -> Double {
+                  guard isRunning else { return 0 }
                   let secs = max(0, Date().timeIntervalSince(startDate))
                   return basePrice * ordersPerHour * hourFactor(Date()) * (secs / 3600.0)
               }
 
+              /// 今天的在途收入 = 已经确定的金额 + 这一段新跑的
+              private func timeAccrued() -> Double {
+                  dayBase + segAccrued()
+              }
+
               /// 这次上班已经在线多少秒（上报给站长用）
               var onlineSeconds: Int {
-                  isRunning ? max(0, Int(Date().timeIntervalSince(startDate))) : 0
+                  totalOnlineSeconds
               }
 
               /// 已入账：真实单量 × 起步价
@@ -152,6 +160,11 @@ jobs:
                   let value = (total * 100).rounded() / 100
                   settledTotal = value
                   UserDefaults.standard.set(value, forKey: "todaySettled")
+                  // 手填的是今天到手总额，已经包含之前记的单，所以清掉，避免重复相加
+                  dayBase = value
+                  banked = 0
+                  UserDefaults.standard.set(dayBase, forKey: "run.dayBase")
+                  UserDefaults.standard.set(0.0, forKey: "todayBanked")
                   let unit = max(0.01, basePrice)
                   let n = explicitOrders ?? Int((value / unit).rounded())
                   orders = n
@@ -164,8 +177,8 @@ jobs:
               /// 歇过一会儿又要接着跑：把上次填的今日总额转成已入账，收入从那个数接着涨
               func resumeFromSettled() {
                   guard let t = settledTotal else { return }
-                  banked = max(0, t - timeAccrued())
-                  UserDefaults.standard.set(banked, forKey: "todayBanked")
+                  dayBase = t
+                  UserDefaults.standard.set(dayBase, forKey: "run.dayBase")
                   settledTotal = nil
                   UserDefaults.standard.removeObject(forKey: "todaySettled")
                   earned = recalc()
@@ -237,7 +250,9 @@ jobs:
               /// 直接改成今天平台显示的总收入
               func overrideToday(_ total: Double) {
                   guard isWorking() else { return }
-                  banked = max(0, total - timeAccrued())
+                  dayBase = max(0, total - segAccrued())
+                  UserDefaults.standard.set(dayBase, forKey: "run.dayBase")
+                  banked = 0
                   amounts = []
                   UserDefaults.standard.set(banked, forKey: "todayBanked")
                   earned = recalc()
@@ -272,7 +287,9 @@ jobs:
                   ud.set(0.0, forKey: "todayBanked")
                   ud.removeObject(forKey: "todaySettled")
                   accumSeconds = 0
+                  dayBase = 0
                   ud.set(0.0, forKey: "run.accumSeconds")
+                  ud.set(0.0, forKey: "run.dayBase")
                   ud.removeObject(forKey: "run.accumDay")
                   lastEvent = "新的一天"
               }
@@ -305,7 +322,9 @@ jobs:
                   let ud0 = UserDefaults.standard
                   let sameDay = (ud0.string(forKey: "run.accumDay") ?? "") == dayKey()
                   accumSeconds = sameDay ? max(0, ud0.double(forKey: "run.accumSeconds")) : 0
-                  startDate = Date().addingTimeInterval(-accumSeconds)
+                  dayBase = sameDay ? max(0, ud0.double(forKey: "run.dayBase")) : 0
+                  // 收入基线就是今天已经确定的钱，这一段从 0 开始往上加，不重复算
+                  startDate = Date()
                   self.earned = recalc()
                   ud0.set(accumSeconds, forKey: "run.accumSeconds")
                   ud0.set(dayKey(), forKey: "run.accumDay")
@@ -318,11 +337,13 @@ jobs:
                   ud.set(ordersPerHour, forKey: "run.ordersPerHour")
                   ud.set(targetIncome, forKey: "run.targetIncome")
 
-                  let attributes = RiderAttributes(startDate: startDate,
+                  // 灵动岛上的“已上班”显示今天的累计在线，不含休息时间
+                  let attrStart = startDate.addingTimeInterval(-accumSeconds)
+                  let attributes = RiderAttributes(startDate: attrStart,
                                                    basePrice: basePrice,
                                                    ordersPerHour: ordersPerHour)
                   let state = RiderAttributes.ContentState(
-                      earned: 0,
+                      earned: recalc(),
                       booked: 0,
                       orders: orders,
                       targetIncome: targetIncome,
@@ -421,7 +442,7 @@ jobs:
                       isRunning = false
                       return
                   }
-                  let attributes = RiderAttributes(startDate: startDate,
+                  let attributes = RiderAttributes(startDate: startDate.addingTimeInterval(-accumSeconds),
                                                    basePrice: basePrice,
                                                    ordersPerHour: ordersPerHour)
                   let state = RiderAttributes.ContentState(
@@ -491,7 +512,9 @@ jobs:
                   // 先把这一段在线时长累计进去，下次上线接着算
                   if isRunning {
                       accumSeconds += max(0, Date().timeIntervalSince(startDate))
+                      dayBase = timeAccrued()
                       ud.set(accumSeconds, forKey: "run.accumSeconds")
+                      ud.set(dayBase, forKey: "run.dayBase")
                       ud.set(dayKey(), forKey: "run.accumDay")
                   }
                   ud.set(false, forKey: "run.active")
@@ -5597,13 +5620,14 @@ jobs:
                       .toolbar(.hidden, for: .navigationBar)
                       .onAppear {
                           ConfigCenter.shared.syncIfStale()
-                          Task { await manager.restoreIfRunning() }
                           manager.rolloverIfNeeded()
+                          Task { await manager.restoreIfRunning() }
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
                       }
                       .onChange(of: scenePhase) { phase in
                           if phase == .active {
                               ConfigCenter.shared.syncIfStale()
+                              manager.rolloverIfNeeded()
                               Task { await manager.restoreIfRunning() }
                           }
                       }
@@ -5640,7 +5664,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v12.0 · 本地版")
+                          Text("v12.1 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
