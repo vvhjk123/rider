@@ -4189,15 +4189,47 @@ jobs:
                   return v > 0 ? v : 2.5
               }
 
+              func isToday(_ dayId: String) -> Bool {
+                  (Self.dash(dayKey) == dayId) || (dayKey == dayId.replacingOccurrences(of: "-", with: ""))
+              }
+
+              /// 一整天四个班次一起写（补录用）
+              func updateDay(dayId: String, minutes m: [String: Int], orders o: [String: Int], earned: Double) {
+                  guard canEdit(dayId) else { return }
+                  if isToday(dayId) {
+                      for s in shifts {
+                          bump(s.id, "minutes", max(0, m[s.id, default: 0]))
+                          bump(s.id, "orders", max(0, o[s.id, default: 0]))
+                      }
+                      return
+                  }
+                  var rec = history.first(where: { $0.id == dayId }) ?? DayRecord(id: dayId, minutes: [:], orders: [:], earned: 0, totalOrders: 0)
+                  rec.id = dayId
+                  var mm: [String: Int] = [:]
+                  var oo: [String: Int] = [:]
+                  for s in shifts {
+                      mm[s.id] = max(0, m[s.id, default: 0])
+                      oo[s.id] = max(0, o[s.id, default: 0])
+                  }
+                  rec.minutes = mm
+                  rec.orders = oo
+                  rec.totalOrders = oo.values.reduce(0, +)
+                  rec.earned = earned
+                  var list = history.filter { $0.id != dayId }
+                  list.append(rec)
+                  list.sort { $0.id > $1.id }
+                  if list.count > 90 { list = Array(list.prefix(90)) }
+                  history = list
+                  saveHistory()
+              }
+
               /// 改某天某个班次的时长和单数
               func update(dayId: String, shiftId: String, minutes newMinutes: Int, orders newOrders: Int, earned overrideEarned: Double? = nil) {
                   guard canEdit(dayId) else { return }
                   let m = max(0, min(newMinutes, 24 * 60))
                   let o = max(0, newOrders)
 
-                  let isToday = (Self.dash(dayKey) == dayId)
-                      || (dayKey == dayId.replacingOccurrences(of: "-", with: ""))
-                  if isToday {
+                  if isToday(dayId) {
                       bump(shiftId, "minutes", m)
                       bump(shiftId, "orders", o)
                       return
@@ -4279,6 +4311,7 @@ jobs:
               @ObservedObject private var shifts = ShiftStore.shared
               @State private var expanded: Set<String> = []
               @State private var editing: EditTarget?
+              @State private var dayEditing: DayRecord?
 
               struct EditTarget: Identifiable {
                   let dayId: String
@@ -4325,6 +4358,9 @@ jobs:
                   .background(Color.white)
                   .navigationTitle("班次记录")
                   .navigationBarTitleDisplayMode(.inline)
+                  .sheet(item: $dayEditing) { d in
+                      DayEditorSheet(dayId: d.id, record: d)
+                  }
                   .sheet(item: $editing) { t in
                       ShiftEditorSheet(dayId: t.dayId,
                                        shiftId: t.shiftId,
@@ -4417,6 +4453,24 @@ jobs:
                               .contentShape(Rectangle())
                           }
                           .buttonStyle(.plain)
+
+                          if editable {
+                              Button {
+                                  dayEditing = d
+                              } label: {
+                                  HStack(spacing: 4) {
+                                      Image(systemName: "square.and.pencil")
+                                          .font(.system(size: 10, weight: .bold))
+                                      Text(empty ? "补这一天" : "四班一起改")
+                                          .font(.system(size: 10.5, weight: .bold))
+                                  }
+                                  .foregroundStyle(Color(white: 0.35))
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 8)
+                                  .background(Color(white: 0.95), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                              }
+                              .buttonStyle(.plain)
+                          }
 
                           if open || empty {
                               ForEach(shifts.shifts) { s in
@@ -4665,6 +4719,175 @@ jobs:
               private func hideKeyboard() {
                   UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                                   to: nil, from: nil, for: nil)
+              }
+          }
+          // MARK: - 补一整天（四个班次一起填）
+
+          struct DayEditorSheet: View {
+              @Environment(\.dismiss) private var dismiss
+              @ObservedObject private var shifts = ShiftStore.shared
+
+              let dayId: String
+              let record: DayRecord
+
+              @State private var hours: [String: String] = [:]
+              @State private var mins: [String: String] = [:]
+              @State private var orders: [String: String] = [:]
+              @State private var earnedText: String = ""
+
+              private var totalMinutes: Int {
+                  shifts.shifts.reduce(0) { acc, s in
+                      let h = Int(hours[s.id] ?? "") ?? 0
+                      let m = Int(mins[s.id] ?? "") ?? 0
+                      return acc + h * 60 + min(59, max(0, m))
+                  }
+              }
+
+              private var totalOrders: Int {
+                  shifts.shifts.reduce(0) { $0 + (Int(orders[$1.id] ?? "") ?? 0) }
+              }
+
+              var body: some View {
+                  NavigationStack {
+                      ScrollView {
+                          VStack(spacing: 14) {
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 5) {
+                                      Text(dayText)
+                                          .font(.system(size: 15, weight: .bold))
+                                          .foregroundStyle(didaInk)
+                                      Text("忘了点上班也能补。时数、单数按平台账单填，最后填当天一共多少钱。")
+                                          .font(.system(size: 10.5))
+                                          .foregroundStyle(Color(white: 0.55))
+                                  }
+                              }
+
+                              DidaCard {
+                                  VStack(spacing: 14) {
+                                      ForEach(shifts.shifts) { s in
+                                          VStack(alignment: .leading, spacing: 6) {
+                                              HStack(spacing: 6) {
+                                                  Text(s.name)
+                                                      .font(.system(size: 13, weight: .bold))
+                                                      .foregroundStyle(didaInk)
+                                                  Text(s.timeText)
+                                                      .font(.system(size: 9.5))
+                                                      .foregroundStyle(Color(white: 0.6))
+                                              }
+                                              HStack(spacing: 6) {
+                                                  smallField(bind($hours, s.id), "时")
+                                                  smallField(bind($mins, s.id), "分")
+                                                  Spacer(minLength: 0)
+                                                  smallField(bind($orders, s.id), "单")
+                                              }
+                                          }
+                                      }
+                                  }
+                              }
+
+                              DidaCard {
+                                  VStack(alignment: .leading, spacing: 8) {
+                                      CardTitle(text: "这一天到手多少钱")
+                                      HStack(spacing: 4) {
+                                          Text("¥")
+                                              .font(.system(size: 16, weight: .heavy))
+                                              .foregroundStyle(Color(white: 0.45))
+                                          TextField("0", text: $earnedText)
+                                              .keyboardType(.decimalPad)
+                                              .font(.system(size: 24, weight: .heavy))
+                                              .frame(width: 130)
+                                      }
+                                      Text("合计 " + String(totalMinutes / 60) + " 时 " + String(totalMinutes % 60) + " 分 · " + String(totalOrders) + " 单")
+                                          .font(.system(size: 10.5))
+                                          .foregroundStyle(Color(white: 0.55))
+                                  }
+                              }
+                          }
+                          .padding(.horizontal, 16)
+                          .padding(.top, 4)
+                          .padding(.bottom, 20)
+                      }
+                      .background(Color.white)
+                      .navigationTitle("补这一天的班次")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .toolbar {
+                          ToolbarItem(placement: .cancellationAction) {
+                              Button("取消") { dismiss() }
+                          }
+                          ToolbarItem(placement: .confirmationAction) {
+                              Button("保存") { save() }
+                                  .fontWeight(.bold)
+                          }
+                          ToolbarItemGroup(placement: .keyboard) {
+                              Spacer()
+                              Button("完成") {
+                                  UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                                  to: nil, from: nil, for: nil)
+                              }
+                          }
+                      }
+                  }
+                  .onAppear(perform: fill)
+              }
+
+              private func fill() {
+                  for s in shifts.shifts {
+                      let m = record.minutesOf(s.id)
+                      let o = record.ordersOf(s.id)
+                      hours[s.id] = String(m / 60)
+                      mins[s.id] = String(m % 60)
+                      orders[s.id] = String(o)
+                  }
+                  earnedText = record.earned > 0 ? String(format: "%.2f", record.earned) : ""
+              }
+
+              private func save() {
+                  var ms: [String: Int] = [:]
+                  var os: [String: Int] = [:]
+                  for s in shifts.shifts {
+                      let h = Int(hours[s.id] ?? "") ?? 0
+                      let m = min(59, max(0, Int(mins[s.id] ?? "") ?? 0))
+                      ms[s.id] = h * 60 + m
+                      os[s.id] = Int(orders[s.id] ?? "") ?? 0
+                  }
+                  let e = Double(earnedText) ?? record.earned
+                  shifts.updateDay(dayId: dayId, minutes: ms, orders: os, earned: e)
+                  dismiss()
+              }
+
+              private func bind(_ dict: Binding<[String: String]>, _ id: String) -> Binding<String> {
+                  Binding(
+                      get: { dict.wrappedValue[id] ?? "" },
+                      set: { dict.wrappedValue[id] = $0 }
+                  )
+              }
+
+              private func smallField(_ text: Binding<String>, _ unit: String) -> some View {
+                  HStack(spacing: 3) {
+                      TextField("0", text: text)
+                          .keyboardType(.numberPad)
+                          .multilineTextAlignment(.center)
+                          .font(.system(size: 18, weight: .heavy))
+                          .frame(width: 44)
+                          .onChange(of: text.wrappedValue) { v in
+                              let clean = v.filter { $0.isNumber }
+                              if clean != v { text.wrappedValue = clean }
+                          }
+                      Text(unit)
+                          .font(.system(size: 10, weight: .bold))
+                          .foregroundStyle(Color(white: 0.45))
+                  }
+                  .padding(.vertical, 6)
+                  .padding(.horizontal, 8)
+                  .background(Color(white: 0.94), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+              }
+
+              private var dayText: String {
+                  guard let d = ShiftStore.parseDay(dayId) else { return dayId }
+                  let g = DateFormatter()
+                  g.locale = Locale(identifier: "zh_CN")
+                  g.dateFormat = "M月d日 EEE"
+                  return g.string(from: d)
               }
           }
           SWIFT_V
