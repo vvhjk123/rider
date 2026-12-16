@@ -577,16 +577,6 @@ jobs:
               }
               // MARK: - 聊天（站长 ←→ 骑士）
 
-              data class ChatMsg(val id: String, val text: String, val ts: Long, val from: String)
-
-              data class ChatData(
-                  val msgs: List<ChatMsg>,
-                  val riderReadTs: Long,
-                  val bossReadTs: Long
-              ) {
-                  val lastRiderTs: Long get() = msgs.filter { it.from == "rider" }.maxOfOrNull { it.ts } ?: 0L
-              }
-
               /** 读仓库里的一个小文件：有 token 走 contents 接口（实时），没有就走 raw */
               suspend fun readRepo(path: String): String? = withContext(Dispatchers.IO) {
                   if (token.isNotEmpty()) {
@@ -706,6 +696,16 @@ jobs:
               } catch (e: Exception) {
                   0L
               }
+          }
+
+          data class ChatMsg(val id: String, val text: String, val ts: Long, val from: String)
+
+          data class ChatData(
+              val msgs: List<ChatMsg>,
+              val riderReadTs: Long,
+              val bossReadTs: Long
+          ) {
+              val lastRiderTs: Long get() = msgs.filter { it.from == "rider" }.maxOfOrNull { it.ts } ?: 0L
           }
           K_API
           cat > app/src/main/java/com/example/didaadmin/Feed.kt <<'K_FEED'
