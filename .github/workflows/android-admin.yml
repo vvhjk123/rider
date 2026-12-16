@@ -575,137 +575,137 @@ jobs:
                   val pcode = pc.responseCode
                   if (pcode in 200..299) "已处理：${j.optString("name")}" else "处理失败：HTTP $pcode"
               }
-          }
-          // MARK: - 聊天（站长 ←→ 骑士）
+              // MARK: - 聊天（站长 ←→ 骑士）
 
-          data class ChatMsg(val id: String, val text: String, val ts: Long, val from: String)
+              data class ChatMsg(val id: String, val text: String, val ts: Long, val from: String)
 
-          data class ChatData(
-              val msgs: List<ChatMsg>,
-              val riderReadTs: Long,
-              val bossReadTs: Long
-          ) {
-              val lastRiderTs: Long get() = msgs.filter { it.from == "rider" }.maxOfOrNull { it.ts } ?: 0L
-          }
+              data class ChatData(
+                  val msgs: List<ChatMsg>,
+                  val riderReadTs: Long,
+                  val bossReadTs: Long
+              ) {
+                  val lastRiderTs: Long get() = msgs.filter { it.from == "rider" }.maxOfOrNull { it.ts } ?: 0L
+              }
 
-          /** 读仓库里的一个小文件：有 token 走 contents 接口（实时），没有就走 raw */
-          suspend fun readRepo(path: String): String? = withContext(Dispatchers.IO) {
-              if (token.isNotEmpty()) {
+              /** 读仓库里的一个小文件：有 token 走 contents 接口（实时），没有就走 raw */
+              suspend fun readRepo(path: String): String? = withContext(Dispatchers.IO) {
+                  if (token.isNotEmpty()) {
+                      try {
+                          val c = http("https://api.github.com/repos/$repo/contents/$path", auth = true)
+                          val t = body(c)
+                          if (c.responseCode in 200..299) {
+                              val content = JSONObject(t).optString("content").replace("\n", "")
+                              return@withContext String(Base64.decode(content, Base64.DEFAULT))
+                          }
+                      } catch (_: Exception) {
+                      }
+                  }
+                  val urls = listOf(
+                      "https://raw.githubusercontent.com/$repo/main/$path",
+                      "https://cdn.jsdelivr.net/gh/$repo@main/$path"
+                  )
+                  for (u in urls) {
+                      try {
+                          val c = http(u)
+                          val t = body(c)
+                          if (c.responseCode in 200..299 && t.trimStart().startsWith("{")) return@withContext t
+                      } catch (_: Exception) {
+                      }
+                  }
+                  return@withContext null
+              }
+
+              /** 写仓库里的一个小文件（要 token） */
+              suspend fun writeRepo(path: String, text: String, note: String): Boolean = withContext(Dispatchers.IO) {
+                  if (token.isEmpty()) return@withContext false
+                  val url = "https://api.github.com/repos/$repo/contents/$path"
+                  var sha = ""
                   try {
-                      val c = http("https://api.github.com/repos/$repo/contents/$path", auth = true)
-                      val t = body(c)
-                      if (c.responseCode in 200..299) {
-                          val content = JSONObject(t).optString("content").replace("\n", "")
-                          return@withContext String(Base64.decode(content, Base64.DEFAULT))
+                      val gc = http(url, auth = true)
+                      if (gc.responseCode == 200) sha = JSONObject(body(gc)).optString("sha")
+                  } catch (_: Exception) {
+                  }
+                  val payload = JSONObject()
+                  payload.put("message", note)
+                  payload.put("content", Base64.encodeToString(text.toByteArray(), Base64.NO_WRAP))
+                  if (sha.isNotEmpty()) payload.put("sha", sha)
+                  return@withContext try {
+                      val pc = http(url, "PUT", auth = true)
+                      pc.doOutput = true
+                      pc.setRequestProperty("Content-Type", "application/json")
+                      pc.outputStream.write(payload.toString().toByteArray())
+                      pc.responseCode in 200..299
+                  } catch (_: Exception) {
+                      false
+                  }
+              }
+
+              private fun parseChat(text: String?): List<ChatMsg> {
+                  if (text == null) return emptyList()
+                  val out = mutableListOf<ChatMsg>()
+                  try {
+                      val arr = JSONObject(text).optJSONArray("messages") ?: return emptyList()
+                      for (i in 0 until arr.length()) {
+                          val o = arr.optJSONObject(i) ?: continue
+                          val t = o.optString("text", "")
+                          if (t.isEmpty()) continue
+                          out.add(ChatMsg(o.optString("id"), t, o.optLong("ts"), o.optString("from", "rider")))
                       }
                   } catch (_: Exception) {
                   }
+                  return out.sortedBy { it.ts }
               }
-              val urls = listOf(
-                  "https://raw.githubusercontent.com/$repo/main/$path",
-                  "https://cdn.jsdelivr.net/gh/$repo@main/$path"
-              )
-              for (u in urls) {
-                  try {
-                      val c = http(u)
-                      val t = body(c)
-                      if (c.responseCode in 200..299 && t.trimStart().startsWith("{")) return@withContext t
-                  } catch (_: Exception) {
+
+              suspend fun loadChat(): ChatData {
+                  val rider = parseChat(readRepo("chat/rider.json"))
+                  val boss = parseChat(readRepo("chat/boss.json"))
+                  val rr = try {
+                      JSONObject(readRepo("chat/rider_read.json") ?: "{}").optLong("ts")
+                  } catch (e: Exception) {
+                      0L
                   }
-              }
-              return@withContext null
-          }
-
-          /** 写仓库里的一个小文件（要 token） */
-          suspend fun writeRepo(path: String, text: String, note: String): Boolean = withContext(Dispatchers.IO) {
-              if (token.isEmpty()) return@withContext false
-              val url = "https://api.github.com/repos/$repo/contents/$path"
-              var sha = ""
-              try {
-                  val gc = http(url, auth = true)
-                  if (gc.responseCode == 200) sha = JSONObject(body(gc)).optString("sha")
-              } catch (_: Exception) {
-              }
-              val payload = JSONObject()
-              payload.put("message", note)
-              payload.put("content", Base64.encodeToString(text.toByteArray(), Base64.NO_WRAP))
-              if (sha.isNotEmpty()) payload.put("sha", sha)
-              return@withContext try {
-                  val pc = http(url, "PUT", auth = true)
-                  pc.doOutput = true
-                  pc.setRequestProperty("Content-Type", "application/json")
-                  pc.outputStream.write(payload.toString().toByteArray())
-                  pc.responseCode in 200..299
-              } catch (_: Exception) {
-                  false
-              }
-          }
-
-          private fun parseChat(text: String?): List<ChatMsg> {
-              if (text == null) return emptyList()
-              val out = mutableListOf<ChatMsg>()
-              try {
-                  val arr = JSONObject(text).optJSONArray("messages") ?: return emptyList()
-                  for (i in 0 until arr.length()) {
-                      val o = arr.optJSONObject(i) ?: continue
-                      val t = o.optString("text", "")
-                      if (t.isEmpty()) continue
-                      out.add(ChatMsg(o.optString("id"), t, o.optLong("ts"), o.optString("from", "rider")))
+                  val br = try {
+                      JSONObject(readRepo("chat/boss_read.json") ?: "{}").optLong("ts")
+                  } catch (e: Exception) {
+                      0L
                   }
-              } catch (_: Exception) {
+                  val all = (rider + boss).sortedBy { it.ts }.takeLast(200)
+                  return ChatData(all, rr, br)
               }
-              return out.sortedBy { it.ts }
-          }
 
-          suspend fun loadChat(): ChatData {
-              val rider = parseChat(readRepo("chat/rider.json"))
-              val boss = parseChat(readRepo("chat/boss.json"))
-              val rr = try {
-                  JSONObject(readRepo("chat/rider_read.json") ?: "{}").optLong("ts")
-              } catch (e: Exception) {
-                  0L
+              /** 站长发一条 */
+              suspend fun sendChat(text: String): String {
+                  val clean = text.trim()
+                  if (clean.isEmpty()) return "说点啥再发"
+                  if (token.isEmpty()) return "没填 token，发不出去（设置里填一次就行）"
+                  val old = parseChat(readRepo("chat/boss.json"))
+                  val ts = System.currentTimeMillis()
+                  val list = (old + ChatMsg("b-" + ts, clean.take(300), ts, "boss")).takeLast(200)
+                  val arr = JSONArray()
+                  for (m in list) {
+                      val o = JSONObject()
+                      o.put("id", m.id)
+                      o.put("text", m.text)
+                      o.put("ts", m.ts)
+                      o.put("from", m.from)
+                      arr.put(o)
+                  }
+                  val body = JSONObject().put("messages", arr).toString()
+                  return if (writeRepo("chat/boss.json", body, "站长消息 $ts")) "已发送" else "发送失败，检查 token 和网络"
               }
-              val br = try {
+
+              /** 站长看到骑士的消息了 */
+              suspend fun markBossRead(ts: Long) {
+                  if (ts <= 0 || token.isEmpty()) return
+                  writeRepo("chat/boss_read.json", JSONObject().put("ts", ts).toString(), "站长已读 $ts")
+              }
+
+              /** 站长自己的最后阅读时间，用来给骑士端显示已读 */
+              suspend fun bossReadTs(): Long = try {
                   JSONObject(readRepo("chat/boss_read.json") ?: "{}").optLong("ts")
               } catch (e: Exception) {
                   0L
               }
-              val all = (rider + boss).sortedBy { it.ts }.takeLast(200)
-              return ChatData(all, rr, br)
-          }
-
-          /** 站长发一条 */
-          suspend fun sendChat(text: String): String {
-              val clean = text.trim()
-              if (clean.isEmpty()) return "说点啥再发"
-              if (token.isEmpty()) return "没填 token，发不出去（设置里填一次就行）"
-              val old = parseChat(readRepo("chat/boss.json"))
-              val ts = System.currentTimeMillis()
-              val list = (old + ChatMsg("b-" + ts, clean.take(300), ts, "boss")).takeLast(200)
-              val arr = JSONArray()
-              for (m in list) {
-                  val o = JSONObject()
-                  o.put("id", m.id)
-                  o.put("text", m.text)
-                  o.put("ts", m.ts)
-                  o.put("from", m.from)
-                  arr.put(o)
-              }
-              val body = JSONObject().put("messages", arr).toString()
-              return if (writeRepo("chat/boss.json", body, "站长消息 $ts")) "已发送" else "发送失败，检查 token 和网络"
-          }
-
-          /** 站长看到骑士的消息了 */
-          suspend fun markBossRead(ts: Long) {
-              if (ts <= 0 || token.isEmpty()) return
-              writeRepo("chat/boss_read.json", JSONObject().put("ts", ts).toString(), "站长已读 $ts")
-          }
-
-          /** 站长自己的最后阅读时间，用来给骑士端显示已读 */
-          suspend fun bossReadTs(): Long = try {
-              JSONObject(readRepo("chat/boss_read.json") ?: "{}").optLong("ts")
-          } catch (e: Exception) {
-              0L
           }
           K_API
           cat > app/src/main/java/com/example/didaadmin/Feed.kt <<'K_FEED'
