@@ -2172,6 +2172,23 @@ jobs:
               var factorEvening: Double?
               var factorNight: Double?
               var factorOther: Double?
+
+              // 班次目标（远程可调，改完重开 App 生效）
+              var shiftNoonOrders: Int?
+              var shiftTea1Orders: Int?
+              var shiftEveningOrders: Int?
+              var shiftNight1Orders: Int?
+              var shiftNoonMinutes: Int?
+              var shiftTea1Minutes: Int?
+              var shiftEveningMinutes: Int?
+              var shiftNight1Minutes: Int?
+
+              // 首页哪些卡显示
+              var showShift: Bool?
+              var showPlan: Bool?
+              var showOrder: Bool?
+              var showPrice: Bool?
+              var showStatus: Bool?
           }
 
           final class ConfigCenter: ObservableObject {
@@ -2203,6 +2220,18 @@ jobs:
                   syncing = true
                   lastError = nil
                   trySource(0)
+              }
+
+              /// 打开 App 时自动拉一次，10 分钟内不重复拉
+              func syncIfStale() {
+                  if let d = lastSync, Date().timeIntervalSince(d) < 600 { return }
+                  sync()
+              }
+
+              /// 读开关，默认显示
+              static func flag(_ key: String) -> Bool {
+                  if UserDefaults.standard.object(forKey: key) == nil { return true }
+                  return UserDefaults.standard.bool(forKey: key)
               }
 
               private func trySource(_ index: Int) {
@@ -2242,6 +2271,34 @@ jobs:
                   if let v = cfg.factorEvening { ud.set(v, forKey: "factorEvening") }
                   if let v = cfg.factorNight { ud.set(v, forKey: "factorNight") }
                   if let v = cfg.factorOther { ud.set(v, forKey: "factorOther") }
+
+                  // 班次目标：直接写成本机目标，班次卡立刻按这个算
+                  let pairs: [(Int?, String)] = [
+                      (cfg.shiftNoonOrders, "noon"),
+                      (cfg.shiftTea1Orders, "tea1"),
+                      (cfg.shiftEveningOrders, "evening"),
+                      (cfg.shiftNight1Orders, "night1")
+                  ]
+                  for (v, id) in pairs {
+                      if let v = v, v > 0, v <= 99 {
+                          ud.set(v, forKey: "shift." + id + ".targetOrders")
+                      }
+                  }
+
+                  // 卡片显隐
+                  let flags: [(Bool?, String)] = [
+                      (cfg.showShift, "cfg.showShift"),
+                      (cfg.showPlan, "cfg.showPlan"),
+                      (cfg.showOrder, "cfg.showOrder"),
+                      (cfg.showPrice, "cfg.showPrice"),
+                      (cfg.showStatus, "cfg.showStatus")
+                  ]
+                  for (v, key) in flags {
+                      if let v = v { ud.set(v, forKey: key) }
+                  }
+                  Task { @MainActor in
+                      ShiftStore.shared.refreshTargets()
+                  }
 
                   ud.set(cfg.note ?? "", forKey: "cfg.note")
                   ud.set(cfg.version ?? "", forKey: "cfg.version")
@@ -4087,6 +4144,11 @@ jobs:
                   return list
               }
 
+              /// 远程配置写完目标后刷新一次
+              func refreshTargets() {
+                  shifts = Self.makeShifts()
+              }
+
               /// 自己设某个班次的目标单数
               func setTarget(shiftId: String, orders: Int) {
                   guard orders > 0, orders <= 99 else { return }
@@ -5136,12 +5198,12 @@ jobs:
                       ScrollView {
                           VStack(spacing: 14) {
                               heroCard
-                              shiftCard
-                              planCard
-                              orderCard
+                              if ConfigCenter.flag("cfg.showShift") { shiftCard }
+                              if ConfigCenter.flag("cfg.showPlan") { planCard }
+                              if ConfigCenter.flag("cfg.showOrder") { orderCard }
                               startCard
-                              priceCard
-                              statusCard
+                              if ConfigCenter.flag("cfg.showPrice") { priceCard }
+                              if ConfigCenter.flag("cfg.showStatus") { statusCard }
                               Text("只存这台手机上，不上传。")
                                   .font(.system(size: 11))
                                   .foregroundStyle(Color(white: 0.6))
@@ -5154,12 +5216,14 @@ jobs:
                       .background(Color.white)
                       .toolbar(.hidden, for: .navigationBar)
                       .onAppear {
+                          ConfigCenter.shared.syncIfStale()
                           Task { await manager.restoreIfRunning() }
                           manager.rolloverIfNeeded()
                           shifts.tick(isWorking: manager.isRunning, ordersToday: manager.orders, earnedNow: manager.earned)
                       }
                       .onChange(of: scenePhase) { phase in
                           if phase == .active {
+                              ConfigCenter.shared.syncIfStale()
                               Task { await manager.restoreIfRunning() }
                           }
                       }
@@ -5197,7 +5261,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v11.6 · 本地版")
+                          Text("v11.7 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
