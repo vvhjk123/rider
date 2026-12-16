@@ -78,6 +78,8 @@ jobs:
               private var activity: Activity<RiderAttributes>?
               private var refreshTask: Task<Void, Never>?
               private var startDate = Date()
+              /// 今天之前几段已经在线多少秒（中途休息不算，回来后接着往上加）
+              private var accumSeconds: Double = UserDefaults.standard.double(forKey: "run.accumSeconds")
               private var basePrice: Double = 2.5
               private var ordersPerHour: Double = 6
               private var targetIncome: Double = 180
@@ -157,6 +159,23 @@ jobs:
                   earned = value
                   lastEvent = "今天一共 ¥" + String(format: "%.2f", value) + " · " + String(n) + " 单"
                   Task { await push() }
+              }
+
+              /// 歇过一会儿又要接着跑：把上次填的今日总额转成已入账，收入从那个数接着涨
+              func resumeFromSettled() {
+                  guard let t = settledTotal else { return }
+                  banked = max(0, t - timeAccrued())
+                  UserDefaults.standard.set(banked, forKey: "todayBanked")
+                  settledTotal = nil
+                  UserDefaults.standard.removeObject(forKey: "todaySettled")
+                  earned = recalc()
+              }
+
+              /// 今天累计在线多少秒（含之前几段）
+              var totalOnlineSeconds: Int {
+                  let base = accumSeconds
+                  let cur = isRunning ? max(0, Date().timeIntervalSince(startDate)) : 0
+                  return Int(base + cur)
               }
 
               /// 清掉结算锁定，回到随时长上涨
@@ -252,6 +271,9 @@ jobs:
                   ud.set(0, forKey: "todayOrders")
                   ud.set(0.0, forKey: "todayBanked")
                   ud.removeObject(forKey: "todaySettled")
+                  accumSeconds = 0
+                  ud.set(0.0, forKey: "run.accumSeconds")
+                  ud.removeObject(forKey: "run.accumDay")
                   lastEvent = "新的一天"
               }
 
@@ -278,10 +300,16 @@ jobs:
                   self.basePrice = basePrice
                   self.ordersPerHour = ordersPerHour
                   self.targetIncome = targetIncome
-                  self.earned = 0
-                  self.sessionOrders = 0
                   self.orders = orders
-                  startDate = Date()
+                  // 中途下过班：把今天已经跑的时间接上，不要从 0 重新计时
+                  let ud0 = UserDefaults.standard
+                  let sameDay = (ud0.string(forKey: "run.accumDay") ?? "") == dayKey()
+                  accumSeconds = sameDay ? max(0, ud0.double(forKey: "run.accumSeconds")) : 0
+                  startDate = Date().addingTimeInterval(-accumSeconds)
+                  self.earned = recalc()
+                  ud0.set(accumSeconds, forKey: "run.accumSeconds")
+                  ud0.set(dayKey(), forKey: "run.accumDay")
+                  resumeFromSettled()
                   // 记住“正在上班”，App 被杀掉再打开不用重新点
                   let ud = UserDefaults.standard
                   ud.set(true, forKey: "run.active")
@@ -459,8 +487,15 @@ jobs:
               }
 
               func stop() async {
-                  UserDefaults.standard.set(false, forKey: "run.active")
-                  UserDefaults.standard.removeObject(forKey: "run.startAt")
+                  let ud = UserDefaults.standard
+                  // 先把这一段在线时长累计进去，下次上线接着算
+                  if isRunning {
+                      accumSeconds += max(0, Date().timeIntervalSince(startDate))
+                      ud.set(accumSeconds, forKey: "run.accumSeconds")
+                      ud.set(dayKey(), forKey: "run.accumDay")
+                  }
+                  ud.set(false, forKey: "run.active")
+                  ud.removeObject(forKey: "run.startAt")
                   guard #available(iOS 16.2, *), let activity else {
                       isRunning = false
                       return
@@ -4150,34 +4185,61 @@ jobs:
 
               private var dayDash: String { Self.dash(dayKey) }
 
+              private func clockKey(_ p: String) -> String { p + "." + dayDash }
+
+              /// 今天第一次签到的时间（休息过几次都不变）
               func clockInDate() -> Date? {
-                  UserDefaults.standard.object(forKey: "clock.in." + dayDash) as? Date
+                  let ud = UserDefaults.standard
+                  if let d = ud.object(forKey: clockKey("clock.first")) as? Date { return d }
+                  return ud.object(forKey: clockKey("clock.in")) as? Date
+              }
+
+              /// 当前这一段的签到时间
+              func clockSegmentIn() -> Date? {
+                  UserDefaults.standard.object(forKey: clockKey("clock.in")) as? Date
               }
 
               func clockOutDate() -> Date? {
-                  UserDefaults.standard.object(forKey: "clock.out." + dayDash) as? Date
+                  UserDefaults.standard.object(forKey: clockKey("clock.out")) as? Date
+              }
+
+              /// 今天累计在线秒数（休息下线的时间不算，再上线接着加）
+              var workedSecondsToday: Int {
+                  let ud = UserDefaults.standard
+                  var acc = 0.0
+                  if let a = ud.object(forKey: clockKey("clock.accum")) as? Double {
+                      acc = a
+                  } else if let i = clockSegmentIn(), let o = clockOutDate() {
+                      acc = max(0, o.timeIntervalSince(i))
+                  }
+                  if let i = clockSegmentIn(), clockOutDate() == nil {
+                      acc += max(0, Date().timeIntervalSince(i))
+                  }
+                  return Int(acc)
               }
 
               func markClockIn(_ d: Date = Date()) {
                   let ud = UserDefaults.standard
-                  if ud.object(forKey: "clock.in." + dayDash) == nil {
-                      ud.set(d, forKey: "clock.in." + dayDash)
+                  if ud.object(forKey: clockKey("clock.first")) == nil {
+                      ud.set(d, forKey: clockKey("clock.first"))
                   }
-                  ud.removeObject(forKey: "clock.out." + dayDash)
+                  ud.set(d, forKey: clockKey("clock.in"))
+                  ud.removeObject(forKey: clockKey("clock.out"))
                   objectWillChange.send()
               }
 
               func markClockOut(_ d: Date = Date()) {
-                  UserDefaults.standard.set(d, forKey: "clock.out." + dayDash)
+                  let ud = UserDefaults.standard
+                  if let i = clockSegmentIn(), ud.object(forKey: clockKey("clock.out")) == nil {
+                      let acc = (ud.object(forKey: clockKey("clock.accum")) as? Double) ?? 0
+                      ud.set(acc + max(0, d.timeIntervalSince(i)), forKey: clockKey("clock.accum"))
+                  }
+                  ud.set(d, forKey: clockKey("clock.out"))
                   objectWillChange.send()
               }
 
-              /// 今天已在线多久（签到中按现在算，已签退按签退时间算）
-              var workedMinutesToday: Int {
-                  guard let start = clockInDate() else { return 0 }
-                  let end = clockOutDate() ?? Date()
-                  return max(0, Int(end.timeIntervalSince(start) / 60))
-              }
+              /// 今天已在线多久
+              var workedMinutesToday: Int { workedSecondsToday / 60 }
 
               func clockInText() -> String? {
                   guard let d = clockInDate() else { return nil }
@@ -5554,7 +5616,8 @@ jobs:
                       .sheet(isPresented: $showTotalSheet) {
                           SettleSheet(unitPrice: manager.unitPrice(),
                                       startTotal: manager.settledTotal,
-                                      startOrders: manager.settledTotal == nil ? nil : manager.orders) { total, orders in
+                                      startOrders: manager.settledTotal == nil ? nil : manager.orders,
+                                      onRest: { manager.resumeFromSettled() }) { total, orders in
                               manager.settle(total, orders: orders)
                           }
                       }
@@ -5570,16 +5633,14 @@ jobs:
                       return "今天已按这个数结算 · " + String(manager.orders) + " 单"
                   }
                   let booked = String(format: "%.2f", manager.booked)
-                  let head = "已入账 ¥" + booked
-                  let mid = "　本次 " + String(manager.sessionOrders) + " 单"
-                  let tail = " · 今日 " + String(manager.orders) + " 单"
-                  return head + mid + tail
+                  let mins = manager.totalOnlineSeconds / 60
+                  return "已入账 ¥" + booked + " · 今日 " + String(manager.orders) + " 单　累计在线 " + shifts.timeText(mins)
               }
 
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v11.9 · 本地版")
+                          Text("v12.0 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -5878,7 +5939,7 @@ jobs:
                           Button {
                               toggleClock()
                           } label: {
-                              Text(isWorking ? "签退 · 收起灵动岛并结今天" : "签到 · 开灵动岛")
+                              Text(isWorking ? "签退 · 收起灵动岛" : (shifts.clockInDate() == nil ? "签到 · 开灵动岛" : "继续跑 · 接着上次的时长"))
                                   .font(.system(size: 16, weight: .black))
                                   .foregroundStyle(Color.white)
                                   .frame(maxWidth: .infinity)
@@ -5891,8 +5952,8 @@ jobs:
                           .buttonStyle(.plain)
 
                           Text(isWorking
-                               ? "签到时间已记下，签退时自动弹结算，填今天一共多少钱。"
-                               : "签到就开始算时长和收入，关掉 App 再打开也不用重新签到。")
+                               ? "签退后点「只是歇会儿」，时长和收入都留着，下次签到接着加。"
+                               : "签到开始算时长和收入，歇过再签到也从今天的累计接着往上走。")
                               .font(.system(size: 11))
                               .foregroundStyle(Color(white: 0.5))
                       }
@@ -5900,9 +5961,10 @@ jobs:
               }
 
               private var clockStateText: String {
-                  if isWorking { return "签到中" }
-                  if shifts.clockOutDate() != nil { return "今天已签退" }
-                  if shifts.clockInDate() != nil { return "已签到 · 未签退" }
+                  let acc = shifts.workedMinutesToday > 0 ? " · 今天已在线 " + shifts.timeText(shifts.workedMinutesToday) : ""
+                  if isWorking { return "签到中" + acc }
+                  if shifts.clockOutDate() != nil { return "休息中" + acc }
+                  if shifts.clockInDate() != nil { return "已签到 · 未签退" + acc }
                   return "今天还没签到"
               }
 
@@ -6289,6 +6351,7 @@ jobs:
               var unitPrice: Double
               var startTotal: Double?
               var startOrders: Int?
+              var onRest: (() -> Void)?
               var onConfirm: (Double, Int?) -> Void
 
               @State private var totalText: String = ""
@@ -6424,6 +6487,24 @@ jobs:
                                       }
                                   }
                               }
+
+                              Button {
+                                  onRest?()
+                                  dismiss()
+                              } label: {
+                                  VStack(spacing: 3) {
+                                      Text("只是歇会儿 · 今天先不结")
+                                          .font(.system(size: 14, weight: .bold))
+                                          .foregroundStyle(didaInk)
+                                      Text("时长和收入都不清零，下次签到接着往上加")
+                                          .font(.system(size: 10))
+                                          .foregroundStyle(Color(white: 0.5))
+                                  }
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 13)
+                                  .background(Color(white: 0.96), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                              }
+                              .buttonStyle(.plain)
                           }
                           .padding(.horizontal, 16)
                           .padding(.top, 4)
