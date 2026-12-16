@@ -5091,6 +5091,266 @@ jobs:
               }
           }
           SWIFT_V
+          mkdir -p $(dirname App/StatsView.swift)
+          cat > App/StatsView.swift <<'SWIFT_W'
+          //
+          //  StatsView.swift
+          //  统计：近 7 天 / 近 30 天的收入、单量、在线时长、个人排行、班次达标率
+          //  数据全部来自本机的班次记录，不联网
+          //
+
+          import SwiftUI
+
+          struct StatsView: View {
+              @ObservedObject private var shifts = ShiftStore.shared
+              @State private var range: Int = 7
+
+              /// 含今天的全部记录（新到旧）
+              private var allDays: [DayRecord] {
+                  var list = shifts.history
+                  let today = shifts.todayRecord
+                  if today.totalOrders > 0 || today.totalMinutes > 0 {
+                      list.insert(today, at: 0)
+                  }
+                  return list
+              }
+
+              private var days: [DayRecord] {
+                  Array(allDays.prefix(range))
+              }
+
+              private var prevDays: [DayRecord] {
+                  Array(allDays.dropFirst(range).prefix(range))
+              }
+
+              private var totalEarned: Double { days.reduce(0) { $0 + $1.earned } }
+              private var totalOrders: Int { days.reduce(0) { $0 + $1.totalOrders } }
+              private var totalMinutes: Int { days.reduce(0) { $0 + $1.totalMinutes } }
+              private var workedDays: Int { days.filter { $0.totalMinutes > 0 || $0.totalOrders > 0 }.count }
+
+              private var avgPerDay: Double {
+                  guard workedDays > 0 else { return 0 }
+                  return totalEarned / Double(workedDays)
+              }
+
+              private var perHour: Double {
+                  guard totalMinutes > 0 else { return 0 }
+                  return totalEarned / (Double(totalMinutes) / 60.0)
+              }
+
+              private var perOrder: Double {
+                  guard totalOrders > 0 else { return 0 }
+                  return totalEarned / Double(totalOrders)
+              }
+
+              private var prevEarned: Double { prevDays.reduce(0) { $0 + $1.earned } }
+
+              private var maxEarned: Double {
+                  max(1, days.map { $0.earned }.max() ?? 1)
+              }
+
+              var body: some View {
+                  ScrollView {
+                      VStack(spacing: 14) {
+                          rangeBar
+                          summaryCard
+                          chartCard
+                          rankCard
+                          targetCard
+                      }
+                      .padding(.horizontal, 16)
+                      .padding(.top, 6)
+                      .padding(.bottom, 20)
+                  }
+                  .background(Color.white)
+                  .navigationTitle("统计")
+                  .navigationBarTitleDisplayMode(.inline)
+              }
+
+              private var rangeBar: some View {
+                  HStack(spacing: 8) {
+                      ForEach([7, 30], id: \.self) { v in
+                          Button {
+                              range = v
+                          } label: {
+                              Text("近 " + String(v) + " 天")
+                                  .font(.system(size: 12.5, weight: .bold))
+                                  .foregroundStyle(range == v ? didaInk : Color(white: 0.45))
+                                  .padding(.horizontal, 14)
+                                  .padding(.vertical, 8)
+                                  .background(range == v ? didaYellow : Color(white: 0.95), in: Capsule())
+                          }
+                          .buttonStyle(.plain)
+                      }
+                      Spacer(minLength: 0)
+                  }
+              }
+
+              private var summaryCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 12) {
+                          HStack(spacing: 6) {
+                              CardTitle(text: "近 " + String(range) + " 天")
+                              Spacer(minLength: 0)
+                              Text(String(workedDays) + " 天出勤")
+                                  .font(.system(size: 10))
+                                  .foregroundStyle(Color(white: 0.6))
+                          }
+                          HStack(alignment: .top, spacing: 8) {
+                              kpi("收入", "¥" + String(format: "%.0f", totalEarned), .green)
+                              kpi("单量", String(totalOrders) + " 单", Color(white: 0.35))
+                              kpi("在线", hhmm(totalMinutes), Color(white: 0.35))
+                          }
+                          HStack(alignment: .top, spacing: 8) {
+                              kpi("日均", "¥" + String(format: "%.0f", avgPerDay), Color(white: 0.35))
+                              kpi("时薪", "¥" + String(format: "%.1f", perHour), .orange)
+                              kpi("单价", "¥" + String(format: "%.2f", perOrder), Color(white: 0.35))
+                          }
+                          if range == 7 && prevEarned > 0 {
+                              let diff = totalEarned - prevEarned
+                              let up = diff >= 0
+                              Text((up ? "比前 7 天多赚 ¥" : "比前 7 天少赚 ¥") + String(format: "%.0f", abs(diff))
+                                   + "（前 7 天 ¥" + String(format: "%.0f", prevEarned) + "）")
+                                  .font(.system(size: 10.5, weight: .semibold))
+                                  .foregroundStyle(up ? Color.green : Color.orange)
+                          }
+                      }
+                  }
+              }
+
+              private var chartCard: some View {
+                  let shown = Array(days.prefix(14)).reversed()
+                  return DidaCard {
+                      VStack(alignment: .leading, spacing: 10) {
+                          CardTitle(text: "每天赚多少")
+                          HStack(alignment: .bottom, spacing: 4) {
+                              ForEach(Array(shown)) { d in
+                                  VStack(spacing: 4) {
+                                      let ratio = d.earned / maxEarned
+                                      RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                          .fill(d.earned > 0 ? didaYellow : Color(white: 0.92))
+                                          .frame(height: max(4, 76 * ratio))
+                                      Text(dayShort(d.id))
+                                          .font(.system(size: 7.5))
+                                          .foregroundStyle(Color(white: 0.6))
+                                          .lineLimit(1)
+                                  }
+                                  .frame(maxWidth: .infinity)
+                              }
+                          }
+                          .frame(height: 100, alignment: .bottom)
+                          Text("最高一天 ¥" + String(format: "%.0f", maxEarned))
+                              .font(.system(size: 10))
+                              .foregroundStyle(Color(white: 0.55))
+                      }
+                  }
+              }
+
+              private var rankCard: some View {
+                  let ranked = days.filter { $0.earned > 0 }.sorted { $0.earned > $1.earned }.prefix(5)
+                  return DidaCard {
+                      VStack(alignment: .leading, spacing: 10) {
+                          HStack(spacing: 6) {
+                              CardTitle(text: "自己排行")
+                              Spacer(minLength: 0)
+                              Text("按当天收入")
+                                  .font(.system(size: 10))
+                                  .foregroundStyle(Color(white: 0.55))
+                          }
+                          if ranked.isEmpty {
+                              Text("还没数据，跑一天就有了。")
+                                  .font(.system(size: 11))
+                                  .foregroundStyle(Color(white: 0.6))
+                          } else {
+                              ForEach(Array(ranked.enumerated()), id: \.offset) { pair in
+                                  HStack(spacing: 8) {
+                                      Text(String(pair.offset + 1))
+                                          .font(.system(size: 11, weight: .black))
+                                          .foregroundStyle(pair.offset == 0 ? didaInk : Color(white: 0.5))
+                                          .frame(width: 18, height: 18)
+                                          .background(pair.offset == 0 ? didaYellow : Color(white: 0.94), in: Circle())
+                                      Text(dayText(pair.element.id))
+                                          .font(.system(size: 12.5, weight: .semibold))
+                                          .foregroundStyle(didaInk)
+                                      Spacer(minLength: 0)
+                                      Text(String(pair.element.totalOrders) + " 单 · " + hhmm(pair.element.totalMinutes))
+                                          .font(.system(size: 10))
+                                          .foregroundStyle(Color(white: 0.55))
+                                      Text("¥" + String(format: "%.0f", pair.element.earned))
+                                          .font(.system(size: 13, weight: .heavy))
+                                          .monospacedDigit()
+                                          .foregroundStyle(didaInk)
+                                  }
+                                  .padding(.vertical, 3)
+                              }
+                          }
+                      }
+                  }
+              }
+
+              private var targetCard: some View {
+                  DidaCard {
+                      VStack(alignment: .leading, spacing: 10) {
+                          CardTitle(text: "班次达标率")
+                          ForEach(shifts.shifts) { s in
+                              let hit = days.filter { $0.ordersOf(s.id) >= s.targetOrders }.count
+                              let ratio = workedDays > 0 ? Double(hit) / Double(workedDays) : 0
+                              VStack(alignment: .leading, spacing: 5) {
+                                  HStack(spacing: 6) {
+                                      Text(s.name)
+                                          .font(.system(size: 12, weight: .bold))
+                                          .foregroundStyle(didaInk)
+                                      Text("目标 " + String(s.targetOrders) + " 单")
+                                          .font(.system(size: 9.5))
+                                          .foregroundStyle(Color(white: 0.6))
+                                      Spacer(minLength: 0)
+                                      Text(String(hit) + "/" + String(workedDays) + " 天达标")
+                                          .font(.system(size: 10, weight: .semibold))
+                                          .foregroundStyle(ratio >= 0.5 ? Color.green : Color(white: 0.5))
+                                  }
+                                  BarLine(ratio: min(1, ratio), color: ratio >= 0.5 ? .green : Color(white: 0.4))
+                              }
+                              .padding(.vertical, 2)
+                          }
+                      }
+                  }
+              }
+
+              private func kpi(_ title: String, _ value: String, _ color: Color) -> some View {
+                  VStack(alignment: .leading, spacing: 3) {
+                      Text(title)
+                          .font(.system(size: 10))
+                          .foregroundStyle(Color(white: 0.55))
+                      Text(value)
+                          .font(.system(size: 16, weight: .heavy))
+                          .monospacedDigit()
+                          .foregroundStyle(color)
+                          .lineLimit(1)
+                          .minimumScaleFactor(0.65)
+                  }
+                  .frame(maxWidth: .infinity, alignment: .leading)
+              }
+
+              private func hhmm(_ minutes: Int) -> String {
+                  String(minutes / 60) + "时" + String(minutes % 60) + "分"
+              }
+
+              private func dayShort(_ id: String) -> String {
+                  guard let d = ShiftStore.parseDay(id) else { return "" }
+                  let f = DateFormatter()
+                  f.dateFormat = "M/d"
+                  return f.string(from: d)
+              }
+
+              private func dayText(_ id: String) -> String {
+                  guard let d = ShiftStore.parseDay(id) else { return id }
+                  let f = DateFormatter()
+                  f.locale = Locale(identifier: "zh_CN")
+                  f.dateFormat = "M月d日 EEE"
+                  return f.string(from: d)
+              }
+          }
+          SWIFT_W
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -5319,7 +5579,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v11.8 · 本地版")
+                          Text("v11.9 · 本地版")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -5349,6 +5609,14 @@ jobs:
                           HStack(spacing: 6) {
                               CardTitle(text: "今日班次")
                               Spacer(minLength: 0)
+                              NavigationLink {
+                                  StatsView()
+                              } label: {
+                                  Text("统计")
+                                      .font(.system(size: 10.5, weight: .bold))
+                                      .foregroundStyle(Color(white: 0.45))
+                              }
+                              .buttonStyle(.plain)
                               Button {
                                   showTargetSheet = true
                               } label: {
