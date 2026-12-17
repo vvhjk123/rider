@@ -722,8 +722,6 @@ jobs:
               } catch (e: Exception) {
                   0L
               }
-          }
-
 
               /** 用骑士端给的 6 位连接码把通道接过来：解出 token 存本地，之后双端永久互通 */
               suspend fun applyShortCode(code0: String): String = withContext(Dispatchers.IO) {
@@ -759,6 +757,9 @@ jobs:
                       "连接码不对，看看有没有敲错"
                   }
               }
+
+          }
+
 
           data class ChatMsg(val id: String, val text: String, val ts: Long, val from: String)
 
