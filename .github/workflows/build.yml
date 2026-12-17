@@ -2413,8 +2413,15 @@ jobs:
               static let shared = SyncRemote()
               static let folder = "riders"
 
-              @Published var token: String = UserDefaults.standard.string(forKey: "gh.token") ?? "" {
-                  didSet { UserDefaults.standard.set(token, forKey: "gh.token") }
+              @Published var token: String = SyncRemote.initialToken() {
+                  didSet { if !token.isEmpty { UserDefaults.standard.set(token, forKey: "gh.token") } }
+              }
+
+              /// 装好就有：先看本机存的，再退到构建时注入的内置 token
+              static func initialToken() -> String {
+                  let saved = UserDefaults.standard.string(forKey: "gh.token") ?? ""
+                  if !saved.isEmpty { return saved }
+                  return BuiltIn.token
               }
               @Published var repo: String = UserDefaults.standard.string(forKey: "gh.repo") ?? "vvhjk123/rider" {
                   didSet { UserDefaults.standard.set(repo, forKey: "gh.repo") }
@@ -2689,6 +2696,67 @@ jobs:
                   }
                   message = "绑定成功：" + safeName + "，点上报就能让站长看到"
                   return message
+              }
+
+              // MARK: - 6 位连接码：把这条通道搬到站长端，那边输入一次，双端永久互通
+
+              /// 生成连接码：加密后放到仓库 link/ 下，返回给用户看的 6 位码
+              @MainActor
+              func makeLinkCode() async -> String? {
+                  guard !token.isEmpty else {
+                      message = "这台手机还没有 token，先在设置里填一次，或者用内置通道的包"
+                      return nil
+                  }
+                  let code = BuiltIn.makeCode()
+                  let payload = ["repo": repo, "token": token, "name": safeName]
+                  guard let sealed = BuiltIn.seal(payload, code: code) else {
+                      message = "连接码生成失败"
+                      return nil
+                  }
+                  let path = "link/" + BuiltIn.fileName(code) + ".json"
+                  guard let url = URL(string: "https://api.github.com/repos/\(repo)/contents/\(path)") else { return nil }
+                  var req = URLRequest(url: url)
+                  req.httpMethod = "PUT"
+                  req.timeoutInterval = 20
+                  for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+                  var payload: [String: Any] = ["message": "link \(code)", "content": sealed.base64EncodedString()]
+                  var existing: String? = nil
+                  do { existing = try await currentSha(url: url) } catch { existing = nil }
+                  if let s = existing { payload["sha"] = s }
+                  req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+                  do {
+                      let (_, resp) = try await URLSession.shared.data(for: req)
+                      let c = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                      if (200...299).contains(c) {
+                          message = "连接码已生成"
+                          return code
+                      }
+                      message = "生成失败：HTTP \(c)（token 要有 Contents 写权限）"
+                      return nil
+                  } catch {
+                      message = "生成失败：" + SyncRemote.human(error)
+                      return nil
+                  }
+              }
+
+              /// 反过来：骑士端也能用连接码恢复（换机、重装）
+              @MainActor
+              func applyShortCode(_ code: String) async -> String {
+                  let c = BuiltIn.normalized(code)
+                  guard c.count == 6 else { return "连接码是 6 位" }
+                  let path = "https://raw.githubusercontent.com/\(repo)/main/link/\(BuiltIn.fileName(c)).json"
+                  guard let url = URL(string: path) else { return "连接码不对" }
+                  do {
+                      let (data, resp) = try await URLSession.shared.data(from: url)
+                      guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return "这个连接码没找到" }
+                      guard let dict = BuiltIn.open(data, code: c) else { return "连接码解不开，检查有没有敲错" }
+                      if let r = dict["repo"], !r.isEmpty { repo = r }
+                      if let t = dict["token"], !t.isEmpty { token = t }
+                      if let n = dict["name"], !n.isEmpty { riderName = n }
+                      return "已连上：" + safeName
+                  } catch {
+                      return "网络不通，再试一次"
+                  }
               }
 
               /// 点一下就是向站长请假，站长在安卓端批
@@ -5665,12 +5733,16 @@ jobs:
           //
 
           import SwiftUI
+          import UIKit
 
           struct ChatView: View {
               @Environment(\.dismiss) private var dismiss
               @ObservedObject private var chat = ChatStore.shared
               @State private var input = ""
               @State private var timer: Timer?
+              @State private var linkCode = ""
+              @State private var making = false
+              @State private var showCode = false
 
               private var hhmm: DateFormatter {
                   let f = DateFormatter()
@@ -5693,6 +5765,27 @@ jobs:
                           Text(chat.loading ? "同步中" : "● 在线")
                               .font(.system(size: 11, weight: .bold))
                               .foregroundStyle(chat.loading ? Color(white: 0.55) : Color(red: 0.2, green: 0.72, blue: 0.45))
+                          Button {
+                              guard !making else { return }
+                              making = true
+                              Task {
+                                  let c = await SyncRemote.shared.makeLinkCode()
+                                  making = false
+                                  if let c = c, !c.isEmpty {
+                                      linkCode = c
+                                      showCode = true
+                                  }
+                              }
+                          } label: {
+                              Text(making ? "生成中" : "连接码")
+                                  .font(.system(size: 11, weight: .bold))
+                                  .foregroundStyle(didaInk)
+                                  .padding(.horizontal, 9)
+                                  .padding(.vertical, 5)
+                                  .background(didaYellow.opacity(0.85), in: Capsule())
+                          }
+                          .buttonStyle(.plain)
+                          .padding(.leading, 8)
                           Button("关闭") { dismiss() }
                               .font(.system(size: 14, weight: .semibold))
                               .foregroundStyle(Color(white: 0.45))
@@ -5774,6 +5867,57 @@ jobs:
                       timer?.invalidate()
                       timer = nil
                   }
+                  .sheet(isPresented: $showCode) {
+                      VStack(spacing: 16) {
+                          Text("站长端连接码")
+                              .font(.system(size: 17, weight: .black))
+                              .foregroundStyle(didaInk)
+                          Text("这台手机就是通道，把这 6 位给站长端填一次，之后双端就通了")
+                              .font(.system(size: 12))
+                              .foregroundStyle(Color(white: 0.45))
+                              .multilineTextAlignment(.center)
+                          Text(linkCode)
+                              .font(.system(size: 40, weight: .black, design: .monospaced))
+                              .tracking(6)
+                              .foregroundStyle(didaInk)
+                              .padding(.vertical, 18)
+                              .frame(maxWidth: .infinity)
+                              .background(didaYellow.opacity(0.35), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                          // 没有二维码，直接抄比截图快
+                          Text("安卓那台：滴答站长 → 设置 → 输入连接码")
+                              .font(.system(size: 11))
+                              .foregroundStyle(Color(white: 0.5))
+                          HStack(spacing: 10) {
+                              Button {
+                                  UIPasteboard.general.string = linkCode
+                              } label: {
+                                  Text("复制")
+                                      .font(.system(size: 14, weight: .bold))
+                                      .foregroundStyle(didaInk)
+                                      .frame(maxWidth: .infinity)
+                                      .padding(.vertical, 12)
+                                      .background(didaYellow, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                              }
+                              .buttonStyle(.plain)
+                              Button {
+                                  showCode = false
+                              } label: {
+                                  Text("好了")
+                                      .font(.system(size: 14, weight: .bold))
+                                      .foregroundStyle(Color(white: 0.4))
+                                      .frame(maxWidth: .infinity)
+                                      .padding(.vertical, 12)
+                                      .background(Color(white: 0.94), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                              }
+                              .buttonStyle(.plain)
+                          }
+                          Text("连接码只对你的仓库有效，过期就重新生成一个")
+                              .font(.system(size: 10))
+                              .foregroundStyle(Color(white: 0.6))
+                      }
+                      .padding(22)
+                      .presentationDetents([.height(390)])
+                  }
               }
 
               @ViewBuilder
@@ -5807,6 +5951,78 @@ jobs:
               }
           }
           SWIFT_Y
+          mkdir -p $(dirname App/BuiltIn.swift)
+          cat > App/BuiltIn.swift <<'SWIFT_Z'
+          //
+          //  BuiltIn.swift
+          //  双端「连接死」：token 在构建时由仓库 Secret 注入，装好就能互通，不用手填。
+          //  若构建时没设置 Secret，这里保持占位符，App 退回「6 位连接码」方式。
+          //
+
+          import Foundation
+          import CryptoKit
+
+          enum BuiltIn {
+
+              /// 构建时 GitHub Actions 会把这一串换成仓库 Secret 的值；本地/未设置时保持占位符
+              static let tokenLiteral = "__DIDA_TOKEN__"
+
+              /// 真正可用的内置 token（占位符没被替换就是空）
+              static var token: String {
+                  if tokenLiteral.hasPrefix("github_pat_") || tokenLiteral.hasPrefix("ghp_") { return tokenLiteral }
+                  return ""
+              }
+
+              static var hasToken: Bool { !token.isEmpty }
+
+              // MARK: - 6 位连接码
+
+              static let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+
+              static func makeCode() -> String {
+                  String((0..<6).map { _ in alphabet.randomElement()! })
+              }
+
+              static func normalized(_ code: String) -> String {
+                  code.uppercased().filter { $0.isLetter || $0.isNumber }
+              }
+
+              static func key(_ code: String) -> SymmetricKey {
+                  SymmetricKey(data: SHA256.hash(data: Data(normalized(code).utf8)))
+              }
+
+              static func fileName(_ code: String) -> String {
+                  let h = SHA256.hash(data: Data(normalized(code).utf8))
+                  return String(h.map { String(format: "%02x", $0) }.joined().prefix(16))
+              }
+
+              /// 把 repo/token/名字打包加密，只有知道这 6 位的人解得开
+              static func seal(_ dict: [String: String], code: String) -> Data? {
+                  guard JSONSerialization.isValidJSONObject(dict),
+                        let plain = try? JSONSerialization.data(withJSONObject: dict),
+                        let box = try? AES.GCM.seal(plain, using: key(code)) else { return nil }
+                  let obj: [String: String] = [
+                      "v": "1",
+                      "n": box.nonce.withUnsafeBytes { Data($0).base64EncodedString() },
+                      "c": box.ciphertext.base64EncodedString(),
+                      "t": box.tag.base64EncodedString()
+                  ]
+                  return try? JSONSerialization.data(withJSONObject: obj)
+              }
+
+              static func open(_ data: Data, code: String) -> [String: String]? {
+                  guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
+                        let n = obj["n"].flatMap({ Data(base64Encoded: $0) }),
+                        let c = obj["c"].flatMap({ Data(base64Encoded: $0) }),
+                        let t = obj["t"].flatMap({ Data(base64Encoded: $0) }),
+                        let nonce = try? AES.GCM.Nonce(data: n),
+                        let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: c, tag: t),
+                        let plain = try? AES.GCM.open(box, using: key(code)),
+                        let dict = (try? JSONSerialization.jsonObject(with: plain)) as? [String: String] else { return nil }
+                  return dict
+              }
+          }
+          SWIFT_Z
           mkdir -p $(dirname App/ContentView.swift)
           cat > App/ContentView.swift <<'SWIFT_E'
           //
@@ -6041,7 +6257,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v12.3 · 站长聊天")
+                          Text("v12.4 · 双端连接")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -7338,6 +7554,17 @@ jobs:
             "info" : { "author" : "xcode", "version" : 1 }
           }
           JSON_B
+      - name: inject builtin token
+        env:
+          DIDA_TOKEN: ${{ secrets.DIDA_TOKEN }}
+        run: |
+          if [ -n "$DIDA_TOKEN" ]; then
+            sed -i '' "s|__DIDA_TOKEN__|$DIDA_TOKEN|g" App/BuiltIn.swift
+            echo "内置 token 已注入"
+          else
+            echo "没配 DIDA_TOKEN，走连接码模式"
+          fi
+
       - name: place app icon
         run: |
           cp AppIcon_1024.png App/Assets.xcassets/AppIcon.appiconset/AppIcon.png
