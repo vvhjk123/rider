@@ -4538,22 +4538,74 @@ jobs:
                   return f.date(from: id)
               }
 
-              /// 最近 7 天（含今天）才让改
+              // MARK: - 按目标比例摊一整天
+
+              /// 把 total 按 targets 的比例分给四个班，余数给小数部分最大的，保证加起来正好
+              private func spread(_ total: Int, targets: [Int]) -> [String: Int] {
+                  guard total > 0, shifts.count == targets.count else { return [:] }
+                  let safe = targets.map { max(1, $0) }
+                  let sum = safe.reduce(0, +)
+                  guard sum > 0 else { return [:] }
+                  var base: [String: Int] = [:]
+                  var frac: [(String, Double)] = []
+                  var used = 0
+                  for (i, s) in shifts.enumerated() {
+                      let exact = Double(total) * Double(safe[i]) / Double(sum)
+                      let floorV = Int(exact.rounded(.down))
+                      base[s.id] = floorV
+                      used += floorV
+                      frac.append((s.id, exact - Double(floorV)))
+                  }
+                  var rest = total - used
+                  for (id, _) in frac.sorted(by: { $0.1 > $1.1 }) {
+                      if rest <= 0 { break }
+                      base[id, default: 0] += 1
+                      rest -= 1
+                  }
+                  var guardCount = 0
+                  while rest > 0 && guardCount < 200 {
+                      for s in shifts where rest > 0 {
+                          base[s.id, default: 0] += 1
+                          rest -= 1
+                      }
+                      guardCount += 1
+                  }
+                  return base
+              }
+
+              /// 收工填总额、补录：给"一共多少单、多少钱"，按目标比例摊进四个班
+              /// 班次时长已经有真实打卡数据就保留，全空才按目标时长摊
+              func applyDayTotal(dayId: String, orders totalOrders: Int, earned: Double) {
+                  guard canEdit(dayId) else { return }
+                  let o = spread(totalOrders, targets: shifts.map { $0.targetOrders })
+                  var m: [String: Int] = [:]
+                  let old = history.first(where: { $0.id == dayId })
+                  for s in shifts {
+                      m[s.id] = isToday(dayId) ? minutesOf(s.id) : (old?.minutes[s.id] ?? 0)
+                  }
+                  if m.values.reduce(0, +) == 0 {
+                      m = spread(shifts.reduce(0) { $0 + $1.targetMinutes },
+                                 targets: shifts.map { $0.targetMinutes })
+                  }
+                  updateDay(dayId: dayId, minutes: m, orders: o, earned: earned)
+              }
+
+              /// 最近 30 天（含今天）才让改
               func canEdit(_ dayId: String) -> Bool {
                   guard let d = Self.parseDay(dayId) else { return false }
                   let cal = Calendar.current
                   let day = cal.startOfDay(for: d)
                   let today = cal.startOfDay(for: Date())
                   guard let diff = cal.dateComponents([.day], from: day, to: today).day else { return false }
-                  return diff >= 0 && diff <= 6
+                  return diff >= 0 && diff <= 29
               }
 
-              /// 最近 7 天的日期串（含今天），从新到旧
+              /// 最近 30 天的日期串（含今天），从新到旧
               func recentDayIds() -> [String] {
                   let cal = Calendar.current
                   let f = DateFormatter()
                   f.dateFormat = "yyyy-MM-dd"
-                  return (0..<7).map { off in
+                  return (0..<30).map { off in
                       let d = cal.date(byAdding: .day, value: -off, to: Date()) ?? Date()
                       return f.string(from: d)
                   }
@@ -4680,7 +4732,7 @@ jobs:
           //
           //  ShiftHistoryView.swift
           //  班次记录：按天留存每个班次的在线时长与完单量
-          //  最近 7 天（含今天）可以直接点开修改
+          //  最近 30 天（含今天）可以直接点开修改
           //
 
           import SwiftUI
@@ -4701,7 +4753,7 @@ jobs:
                   var id: String { dayId + "#" + shiftId }
               }
 
-              /// 最近 7 天（没记录的也占一张空卡，方便补），后面接更早的历史
+              /// 最近 30 天（没记录的也占一张空卡，方便补），后面接更早的历史
               private var days: [DayRecord] {
                   var list: [DayRecord] = []
                   for id in shifts.recentDayIds() {
@@ -4725,7 +4777,7 @@ jobs:
                           ForEach(days) { d in
                               dayCard(d)
                           }
-                          Text("最近 7 天可以点开改，改完时长和单数会重新算收入。")
+                          Text("最近 30 天可以点开改，改完时长和单数会重新算收入。")
                               .font(.system(size: 10.5))
                               .foregroundStyle(Color(white: 0.55))
                               .padding(.top, 2)
@@ -4861,7 +4913,7 @@ jobs:
                                   shiftLine(d, s, editable: editable)
                               }
                               if !editable {
-                                  Text("超过 7 天了，只留看不改。")
+                                  Text("超过 30 天了，只留看不改。")
                                       .font(.system(size: 10))
                                       .foregroundStyle(Color(white: 0.6))
                               }
@@ -4940,6 +4992,8 @@ jobs:
               @State private var minuteText: String = ""
               @State private var orderText: String = ""
               @State private var earnedText: String = ""
+              @State private var bulkOrders: String = ""
+              @State private var bulkEarned: String = ""
 
               private var totalMinutes: Int {
                   let h = Int(hourText) ?? 0
@@ -5147,6 +5201,56 @@ jobs:
                               }
 
                               DidaCard {
+                                  VStack(alignment: .leading, spacing: 9) {
+                                      CardTitle(text: "整天一起填")
+                                      Text("只记得总数就填这两个：按四个班的目标比例自动摊进去，下面的细表也会跟着变。")
+                                          .font(.system(size: 10.5))
+                                          .foregroundStyle(Color(white: 0.55))
+                                      HStack(spacing: 8) {
+                                          HStack(spacing: 3) {
+                                              TextField("0", text: $bulkOrders)
+                                                  .keyboardType(.numberPad)
+                                                  .multilineTextAlignment(.center)
+                                                  .font(.system(size: 20, weight: .heavy))
+                                                  .frame(width: 56)
+                                              Text("单").font(.system(size: 10, weight: .bold))
+                                                  .foregroundStyle(Color(white: 0.45))
+                                          }
+                                          .padding(.vertical, 7)
+                                          .padding(.horizontal, 9)
+                                          .background(Color(white: 0.94), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                                          HStack(spacing: 3) {
+                                              Text("¥").font(.system(size: 13, weight: .heavy))
+                                                  .foregroundStyle(Color(white: 0.45))
+                                              TextField("0", text: $bulkEarned)
+                                                  .keyboardType(.decimalPad)
+                                                  .multilineTextAlignment(.center)
+                                                  .font(.system(size: 20, weight: .heavy))
+                                                  .frame(width: 76)
+                                          }
+                                          .padding(.vertical, 7)
+                                          .padding(.horizontal, 9)
+                                          .background(Color(white: 0.94), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                                          Spacer(minLength: 0)
+
+                                          Button {
+                                              fillFromBulk()
+                                          } label: {
+                                              Text("摊到四班")
+                                                  .font(.system(size: 12, weight: .bold))
+                                                  .foregroundStyle(didaInk)
+                                                  .padding(.horizontal, 13)
+                                                  .padding(.vertical, 9)
+                                                  .background(didaYellow, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                                          }
+                                          .buttonStyle(.plain)
+                                      }
+                                  }
+                              }
+
+                              DidaCard {
                                   VStack(spacing: 14) {
                                       ForEach(shifts.shifts) { s in
                                           VStack(alignment: .leading, spacing: 6) {
@@ -5214,6 +5318,41 @@ jobs:
                   .onAppear(perform: fill)
               }
 
+
+              private func fillFromBulk() {
+                  let n = Int(bulkOrders.filter { $0.isNumber }) ?? 0
+                  if n > 0 {
+                      let targets = shifts.shifts.map { max(1, $0.targetOrders) }
+                      let sum = targets.reduce(0, +)
+                      var base: [String: Int] = [:]
+                      var frac: [(String, Double)] = []
+                      var used = 0
+                      for (i, s) in shifts.shifts.enumerated() {
+                          let exact = Double(n) * Double(targets[i]) / Double(sum)
+                          let f = Int(exact.rounded(.down))
+                          base[s.id] = f
+                          used += f
+                          frac.append((s.id, exact - Double(f)))
+                      }
+                      var rest = n - used
+                      for (id, _) in frac.sorted(by: { $0.1 > $1.1 }) {
+                          if rest <= 0 { break }
+                          base[id, default: 0] += 1
+                          rest -= 1
+                      }
+                      for s in shifts.shifts { orders[s.id] = String(base[s.id] ?? 0) }
+                      for s in shifts.shifts {
+                          if (hours[s.id] ?? "").isEmpty && (mins[s.id] ?? "").isEmpty {
+                              hours[s.id] = String(s.targetMinutes / 60)
+                              mins[s.id] = String(s.targetMinutes % 60)
+                          }
+                      }
+                  }
+                  let e = bulkEarned.filter { $0.isNumber || $0 == "." }
+                  if !e.isEmpty { earnedText = e }
+                  hideKeyboard()
+              }
+
               private func fill() {
                   for s in shifts.shifts {
                       let m = record.minutesOf(s.id)
@@ -5226,6 +5365,11 @@ jobs:
               }
 
               private func save() {
+                  // 只填了「整天一起填」没点按钮：保存时自动摊一次
+                  let typed = shifts.shifts.reduce(0) { $0 + (Int(orders[$1.id] ?? "") ?? 0) }
+                  if typed == 0, (Int(bulkOrders.filter { $0.isNumber }) ?? 0) > 0 {
+                      fillFromBulk()
+                  }
                   var ms: [String: Int] = [:]
                   var os: [String: Int] = [:]
                   for s in shifts.shifts {
@@ -6231,9 +6375,10 @@ jobs:
                       .sheet(isPresented: $showTotalSheet) {
                           SettleSheet(unitPrice: manager.unitPrice(),
                                       startTotal: manager.settledTotal,
-                                      startOrders: manager.settledTotal == nil ? nil : manager.orders,
-                                      onRest: { manager.resumeFromSettled() }) { total, orders in
+                                      startOrders: manager.settledTotal == nil ? nil : manager.orders) { total, orders in
                               manager.settle(total, orders: orders)
+                              shifts.applyDayTotal(dayId: shifts.todayRecord.id,
+                                                   orders: manager.orders, earned: total)
                           }
                       }
                   }
@@ -6257,7 +6402,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v12.4 · 双端连接")
+                          Text("v12.5 · 两套账合一")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -6498,7 +6643,7 @@ jobs:
                                   Button {
                                       manager.changeBasePrice(v)
                                   } label: {
-                                      Text(String(format: "%.1f", v))
+                                      Text(priceText(v))
                                           .font(.system(size: 10.5, weight: .bold))
                                           .foregroundStyle(abs(manager.unitPrice() - v) < 0.01 ? didaInk : Color(white: 0.45))
                                           .padding(.horizontal, 9)
@@ -6510,19 +6655,6 @@ jobs:
                                   }
                               }
                               Spacer(minLength: 0)
-                              if isWorking {
-                                  Button {
-                                      manager.recordOrder()
-                                  } label: {
-                                      Text("+1 单")
-                                          .font(.system(size: 10.5, weight: .bold))
-                                          .foregroundStyle(Color(white: 0.4))
-                                          .padding(.horizontal, 10)
-                                          .padding(.vertical, 5)
-                                          .background(Color(white: 0.95), in: Capsule())
-                                  }
-                                  .buttonStyle(.plain)
-                              }
                           }
 
                           if manager.settledTotal != nil {
@@ -6548,7 +6680,11 @@ jobs:
                   }
               }
 
-              private var priceOptions: [Double] { [2.5, 3.0, 3.5, 4.0, 5.0] }
+              private var priceOptions: [Double] { [2.5, 3.0, 3.5, 4.33, 5.0] }
+
+              private func priceText(_ v: Double) -> String {
+                  v == v.rounded() ? String(format: "%.1f", v) : String(format: "%.2f", v)
+              }
 
 
               private var clockCard: some View {
@@ -6623,8 +6759,9 @@ jobs:
                   if isWorking {
                       shifts.markClockOut()
                       Task { await manager.stop() }
-                      showTotalSheet = true
                   } else {
+                      // 之前收工结算过又要接着跑：从那个数往上加，不重复
+                      if manager.settledTotal != nil { manager.resumeFromSettled() }
                       shifts.markClockIn()
                       Task {
                           await manager.start(basePrice: basePrice,
@@ -6984,7 +7121,6 @@ jobs:
               var unitPrice: Double
               var startTotal: Double?
               var startOrders: Int?
-              var onRest: (() -> Void)?
               var onConfirm: (Double, Int?) -> Void
 
               @State private var totalText: String = ""
@@ -7100,17 +7236,17 @@ jobs:
                                       CardTitle(text: "常用金额")
                                       ScrollView(.horizontal, showsIndicators: false) {
                                           HStack(spacing: 8) {
-                                              ForEach([150, 180, 200, 216, 240, 300], id: \.self) { v in
+                                              ForEach([216.5, 200, 240, 300, 180, 150], id: \.self) { v in
                                                   Button {
-                                                      totalText = String(v)
+                                                      totalText = v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v)
                                                   } label: {
-                                                      Text(String(v))
+                                                      Text(v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v))
                                                           .font(.system(size: 13, weight: .bold))
-                                                          .foregroundStyle(Int(total) == v ? didaInk : Color(white: 0.4))
+                                                          .foregroundStyle(abs(total - v) < 0.01 ? didaInk : Color(white: 0.4))
                                                           .padding(.horizontal, 14)
                                                           .padding(.vertical, 9)
                                                           .background(
-                                                              Int(total) == v ? didaYellow : Color(white: 0.95),
+                                                              abs(total - v) < 0.01 ? didaYellow : Color(white: 0.95),
                                                               in: Capsule()
                                                           )
                                                   }
@@ -7121,23 +7257,11 @@ jobs:
                                   }
                               }
 
-                              Button {
-                                  onRest?()
-                                  dismiss()
-                              } label: {
-                                  VStack(spacing: 3) {
-                                      Text("只是歇会儿 · 今天先不结")
-                                          .font(.system(size: 14, weight: .bold))
-                                          .foregroundStyle(didaInk)
-                                      Text("时长和收入都不清零，下次签到接着往上加")
-                                          .font(.system(size: 10))
-                                          .foregroundStyle(Color(white: 0.5))
-                                  }
-                                  .frame(maxWidth: .infinity)
-                                  .padding(.vertical, 13)
-                                  .background(Color(white: 0.96), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                              }
-                              .buttonStyle(.plain)
+                              Text("想先歇会儿就别填，直接关掉：时长和收入都留着，下次签到接着加。")
+                                  .font(.system(size: 10.5))
+                                  .foregroundStyle(Color(white: 0.5))
+                                  .frame(maxWidth: .infinity, alignment: .center)
+                                  .padding(.vertical, 8)
                           }
                           .padding(.horizontal, 16)
                           .padding(.top, 4)
