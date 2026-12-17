@@ -6283,7 +6283,7 @@ jobs:
                               .buttonStyle(.plain)
                               Button {
                                   if let u = URL(string: "https://github.com/login/device") {
-                                      UIApplication.shared.open(u)
+                                      UIApplication.shared.open(u, options: [:], completionHandler: nil)
                                   }
                               } label: {
                                   Text("再打开一次")
@@ -6346,7 +6346,7 @@ jobs:
                       UIPasteboard.general.string = sync.deviceCode
                       if let u = URL(string: "https://github.com/login/device?user_code=" + plain) {
                           try? await Task.sleep(nanoseconds: 600_000_000)
-                          UIApplication.shared.open(u)
+                          UIApplication.shared.open(u, options: [:], completionHandler: nil)
                       }
                       let done = await sync.pollDeviceLogin()
                       if done {
