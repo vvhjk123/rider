@@ -6466,6 +6466,8 @@ jobs:
                           case 0:
                               WorkTab()
                           case 1:
+                              NavigationStack { PlanView() }
+                          case 2:
                               TrackTab()
                           default:
                               SettingsTab()
@@ -6544,13 +6546,14 @@ jobs:
               @Binding var sel: Int
               private let items: [(String, String)] = [
                   ("bolt.fill", "跑单"),
+                  ("chart.pie.fill", "开销"),
                   ("map.fill", "轨迹"),
                   ("gearshape.fill", "设置")
               ]
 
               var body: some View {
                   HStack(spacing: 4) {
-                      ForEach(0..<3, id: \.self) { i in
+                      ForEach(0..<4, id: \.self) { i in
                           Button {
                               sel = i
                           } label: {
@@ -6606,10 +6609,8 @@ jobs:
                           VStack(spacing: 14) {
                               heroCard
                               if ConfigCenter.flag("cfg.showShift") { shiftCard }
-                              if ConfigCenter.flag("cfg.showPlan") { planCard }
                               if ConfigCenter.flag("cfg.showOrder") { orderCard }
                               clockCard
-                              if ConfigCenter.flag("cfg.showPrice") { priceCard }
                               if ConfigCenter.flag("cfg.showStatus") { statusCard }
                               Text("只存这台手机上，不上传。")
                                   .font(.system(size: 11))
@@ -6674,7 +6675,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v12.9 · 连得更稳")
+                          Text("v12.10 · 开销独立页")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -6802,56 +6803,6 @@ jobs:
                       }
                       BarLine(ratio: orderRatio, color: Color.orange)
                   }
-              }
-
-              private var planCard: some View {
-                  NavigationLink {
-                      PlanView()
-                  } label: {
-                      DidaCard {
-                          VStack(alignment: .leading, spacing: 10) {
-                              HStack(spacing: 12) {
-                                  ZStack {
-                                      RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                          .fill(Color.orange.opacity(0.14))
-                                          .frame(width: 40, height: 40)
-                                      Image(systemName: "chart.pie.fill")
-                                          .font(.system(size: 16, weight: .bold))
-                                          .foregroundStyle(Color.orange)
-                                  }
-                                  VStack(alignment: .leading, spacing: 3) {
-                                      Text("开销计划")
-                                          .font(.system(size: 15, weight: .bold))
-                                          .foregroundStyle(didaInk)
-                                      Text("每月固定 ¥" + String(format: "%.0f", plan.monthlyBills)
-                                           + " · 池子 ¥" + String(format: "%.1f", plan.pool))
-                                          .font(.system(size: 11))
-                                          .foregroundStyle(Color(white: 0.48))
-                                  }
-                                  Spacer(minLength: 0)
-                                  Image(systemName: "chevron.right")
-                                      .font(.system(size: 12, weight: .bold))
-                                      .foregroundStyle(Color(white: 0.72))
-                              }
-                              AllocationBar(bills: todayPlan.bills, wish: todayPlan.wish, free: todayPlan.free)
-                              HStack(spacing: 6) {
-                                  Text("今天：账单 ¥" + String(format: "%.1f", todayPlan.bills)
-                                       + " · 心愿 ¥" + String(format: "%.1f", todayPlan.wish)
-                                       + " · 自由 ¥" + String(format: "%.1f", todayPlan.free))
-                                      .font(.system(size: 10))
-                                      .foregroundStyle(Color(white: 0.58))
-                                  Spacer(minLength: 0)
-                                  if let w = nextWish {
-                                      Text(w.wish.name + " " + String(format: "%.0f", w.progress * 100) + "%")
-                                          .font(.system(size: 10, weight: .bold))
-                                          .foregroundStyle(Color(white: 0.45))
-                                  }
-                              }
-                          }
-                          .padding(.vertical, 2)
-                      }
-                  }
-                  .buttonStyle(.plain)
               }
 
               private var todayPlan: DayPlan { plan.plan(forToday: manager.earned) }
@@ -7044,35 +6995,6 @@ jobs:
                   }
               }
 
-              private var priceCard: some View {
-                  DidaCard {
-                      VStack(spacing: 0) {
-                          CardTitle(text: "计价").frame(maxWidth: .infinity, alignment: .leading)
-                          HStack {
-                              Text("起步价（元/单）").font(.system(size: 14))
-                              Spacer()
-                              TextField("2.5", value: $basePrice, format: .number)
-                                  .multilineTextAlignment(.trailing)
-                                  .keyboardType(.decimalPad)
-                                  .frame(width: 90)
-                                  .font(.system(size: 14, weight: .semibold))
-                          }
-                          .padding(.vertical, 12)
-                          Divider().opacity(0.5)
-                          HStack {
-                              Text("目标收入（元/天）").font(.system(size: 14))
-                              Spacer()
-                              TextField("180", value: $targetIncome, format: .number)
-                                  .multilineTextAlignment(.trailing)
-                                  .keyboardType(.decimalPad)
-                                  .frame(width: 90)
-                                  .font(.system(size: 14, weight: .semibold))
-                          }
-                          .padding(.vertical, 12)
-                      }
-                  }
-              }
-
               private var statusCard: some View {
                   DidaCard {
                       VStack(spacing: 0) {
@@ -7233,11 +7155,39 @@ jobs:
           struct SettingsTab: View {
               @StateObject private var loc = LocationKeeper.shared
               @AppStorage("deepKeepAlive") private var deepKeepAlive: Bool = true
+              @AppStorage("basePrice") private var basePrice: Double = 2.5
+              @AppStorage("targetIncome") private var targetIncome: Double = 180
 
               var body: some View {
                   NavigationStack {
                       ScrollView {
                           VStack(spacing: 14) {
+                              DidaCard {
+                                  VStack(spacing: 0) {
+                                      CardTitle(text: "计价").frame(maxWidth: .infinity, alignment: .leading)
+                                      HStack {
+                                          Text("起步价（元/单）").font(.system(size: 14))
+                                          Spacer()
+                                          TextField("2.5", value: $basePrice, format: .number)
+                                              .multilineTextAlignment(.trailing)
+                                              .keyboardType(.decimalPad)
+                                              .frame(width: 90)
+                                              .font(.system(size: 14, weight: .semibold))
+                                      }
+                                      .padding(.vertical, 12)
+                                      Divider().opacity(0.5)
+                                      HStack {
+                                          Text("目标收入（元/天）").font(.system(size: 14))
+                                          Spacer()
+                                          TextField("180", value: $targetIncome, format: .number)
+                                              .multilineTextAlignment(.trailing)
+                                              .keyboardType(.decimalPad)
+                                              .frame(width: 90)
+                                              .font(.system(size: 14, weight: .semibold))
+                                      }
+                                      .padding(.vertical, 12)
+                                  }
+                              }
                               DidaCard {
                                   VStack(alignment: .leading, spacing: 10) {
                                       CardTitle(text: "后台")
