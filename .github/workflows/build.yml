@@ -5888,6 +5888,7 @@ jobs:
               @State private var linkCode = ""
               @State private var making = false
               @State private var showCode = false
+              @State private var linkError = ""
 
               private var hhmm: DateFormatter {
                   let f = DateFormatter()
@@ -5913,21 +5914,33 @@ jobs:
                           Button {
                               guard !making else { return }
                               making = true
+                              linkError = ""
                               Task {
                                   let c = await SyncRemote.shared.makeLinkCode()
                                   making = false
                                   if let c = c, !c.isEmpty {
                                       linkCode = c
                                       showCode = true
+                                  } else {
+                                      let m = SyncRemote.shared.message
+                                      linkError = (m.isEmpty || m == "还没上报过")
+                                          ? "没连上 GitHub，检查网络再点一次"
+                                          : m
                                   }
                               }
                           } label: {
-                              Text(making ? "生成中" : "连接码")
-                                  .font(.system(size: 11, weight: .bold))
-                                  .foregroundStyle(didaInk)
-                                  .padding(.horizontal, 9)
-                                  .padding(.vertical, 5)
-                                  .background(didaYellow.opacity(0.85), in: Capsule())
+                              HStack(spacing: 4) {
+                                  if making {
+                                      ProgressView().scaleEffect(0.6).frame(width: 12, height: 12)
+                                  }
+                                  Text(making ? "生成中" : "连接码")
+                                      .font(.system(size: 11.5, weight: .bold))
+                                      .foregroundStyle(didaInk)
+                              }
+                              .padding(.horizontal, 11)
+                              .padding(.vertical, 8)
+                              .background(didaYellow, in: Capsule())
+                              .contentShape(Capsule())
                           }
                           .buttonStyle(.plain)
                           .padding(.leading, 8)
@@ -6011,6 +6024,14 @@ jobs:
                   .onDisappear {
                       timer?.invalidate()
                       timer = nil
+                  }
+                  .alert("连接码没生成出来", isPresented: Binding(
+                      get: { !linkError.isEmpty },
+                      set: { if !$0 { linkError = "" } }
+                  )) {
+                      Button("知道了", role: .cancel) { linkError = "" }
+                  } message: {
+                      Text(linkError)
                   }
                   .sheet(isPresented: $showCode) {
                       VStack(spacing: 16) {
@@ -6403,7 +6424,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v12.5 · 两套账合一")
+                          Text("v12.6 · 连接码修复")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))

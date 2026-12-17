@@ -2242,28 +2242,27 @@ jobs:
                   Text("骑士端 → 聊天页右上角「连接码」，把 6 位填这里，双端就通了。只填一次。",
                       color = SubText, fontSize = 11.sp)
                   Spacer(Modifier.height(8.dp))
-                  OutlinedTextField(code, { code = it.uppercase().take(6) },
+                  OutlinedTextField(code, { code = it.uppercase().filter { c -> c.isLetterOrDigit() }.take(6) },
                       label = { Text("6 位连接码", fontSize = 11.sp) },
                       modifier = Modifier.fillMaxWidth(), singleLine = true)
                   Spacer(Modifier.height(10.dp))
-                  Row(verticalAlignment = Alignment.CenterVertically) {
-                      Button(onClick = {
-                          if (busy) return@Button
-                          busy = true
-                          msg = ""
-                          scope.launch {
-                              val r = Api.applyShortCode(code)
-                              msg = r
-                              busy = false
-                              if (r.startsWith("连上")) onSaved()
-                          }
-                      }, colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
-                          Text(if (busy) "连接中…" else "连接", color = Color.Black, fontSize = 13.sp)
+                  Button(onClick = {
+                      if (busy) return@Button
+                      busy = true
+                      msg = ""
+                      scope.launch {
+                          val r = Api.applyShortCode(code)
+                          msg = if (r.isEmpty()) "连上了，聊天和已读都能用" else r
+                          busy = false
+                          if (r.isEmpty() || r.startsWith("连上")) onSaved()
                       }
-                      if (msg.isNotEmpty()) {
-                          Spacer(Modifier.width(10.dp))
-                          Text(msg, color = if (msg.startsWith("连上")) GreenC else RedC, fontSize = 11.sp)
-                      }
+                  }, modifier = Modifier.fillMaxWidth().height(46.dp),
+                      colors = ButtonDefaults.buttonColors(containerColor = Orange)) {
+                      Text(if (busy) "连接中…" else "连接", color = Color.Black, fontSize = 14.sp)
+                  }
+                  if (msg.isNotEmpty()) {
+                      Spacer(Modifier.height(8.dp))
+                      Text(msg, color = if (msg.startsWith("连上")) GreenC else RedC, fontSize = 11.5.sp)
                   }
               }
           }
