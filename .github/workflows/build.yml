@@ -6258,7 +6258,7 @@ jobs:
                           }
                           .buttonStyle(.plain)
                       } else if phase == 1 {
-                          Text("浏览器里打开下面的网址，把这个码填进去")
+                          Text("码已复制，也帮你打开了 GitHub 授权页\n进去点 Authorize 就行")
                               .font(.system(size: 12))
                               .foregroundStyle(Color(white: 0.45))
                               .multilineTextAlignment(.center)
@@ -6286,7 +6286,7 @@ jobs:
                                       UIApplication.shared.open(u)
                                   }
                               } label: {
-                                  Text("打开 GitHub")
+                                  Text("再打开一次")
                                       .font(.system(size: 14, weight: .bold))
                                       .foregroundStyle(didaInk)
                                       .frame(maxWidth: .infinity)
@@ -6297,7 +6297,7 @@ jobs:
                           }
                           HStack(spacing: 7) {
                               ProgressView().scaleEffect(0.7)
-                              Text("等你授权，好了这里会自动跳过去")
+                              Text("等你点 Authorize，好了自动跳过去")
                                   .font(.system(size: 11))
                                   .foregroundStyle(Color(white: 0.5))
                           }
@@ -6341,6 +6341,13 @@ jobs:
                           return
                       }
                       phase = 1
+                      // 拿到码就自动复制、自动打开授权页（带码预填），他只要点一下 Authorize
+                      let plain = sync.deviceCode.replacingOccurrences(of: "-", with: "")
+                      UIPasteboard.general.string = sync.deviceCode
+                      if let u = URL(string: "https://github.com/login/device?user_code=" + plain) {
+                          try? await Task.sleep(nanoseconds: 600_000_000)
+                          UIApplication.shared.open(u)
+                      }
                       let done = await sync.pollDeviceLogin()
                       if done {
                           phase = 2
@@ -6661,7 +6668,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v12.7 · 一键登录")
+                          Text("v12.8 · 一键登录")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))

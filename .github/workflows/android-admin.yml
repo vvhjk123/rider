@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 17
-                  versionName "2.6"
+                  versionCode 18
+                  versionName "2.7"
               }
 
               buildTypes {
@@ -1208,12 +1208,25 @@ jobs:
 
               fun openBrowser(c: Context) {
                   try {
+                      val plain = code.replace("-", "")
+                      val url = if (plain.isEmpty()) "https://github.com/login/device"
+                                else "https://github.com/login/device?user_code=" + plain
                       c.startActivity(
-                          Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/login/device"))
+                          Intent(Intent.ACTION_VIEW, Uri.parse(url))
                               .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                       )
                   } catch (_: Exception) {
                   }
+              }
+
+              /// 自动复制码并直接打开授权页，省掉手抄
+              fun autoOpen(c: Context) {
+                  try {
+                      val cm = c.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                      cm.setPrimaryClip(android.content.ClipData.newPlainText("code", code))
+                  } catch (_: Exception) {
+                  }
+                  openBrowser(c)
               }
 
               suspend fun start(c: Context) {
@@ -1228,7 +1241,7 @@ jobs:
                           code = j.optString("user_code")
                           val dev = j.optString("device_code")
                           val iv = j.optInt("interval", 5).let { if (it < 5) 5 else it }
-                          msg = "在浏览器里输入这个码，点 Authorize"
+                          msg = "码已复制，并帮你打开了授权页"
                           var waited = 0
                           var tok = ""
                           while (waited < 880) {
@@ -2220,6 +2233,15 @@ jobs:
                           Spacer(Modifier.height(8.dp))
                           Button(onClick = {
                               scope.launch {
+                                  scope.launch {
+                                      // 等码出来就去把授权页打开
+                                      var n = 0
+                                      while (n < 120 && GitHubLogin.code.isEmpty()) {
+                                          kotlinx.coroutines.delay(250)
+                                          n++
+                                      }
+                                      if (GitHubLogin.code.isNotEmpty()) GitHubLogin.autoOpen(ctx)
+                                  }
                                   GitHubLogin.start(ctx)
                                   if (GitHubLogin.done) onSaved()
                               }
