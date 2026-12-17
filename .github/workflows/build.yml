@@ -2708,8 +2708,8 @@ jobs:
                       return nil
                   }
                   let code = BuiltIn.makeCode()
-                  let payload = ["repo": repo, "token": token, "name": safeName]
-                  guard let sealed = BuiltIn.seal(payload, code: code) else {
+                  let fields: [String: String] = ["repo": repo, "token": token, "name": safeName]
+                  guard let sealed = BuiltIn.seal(fields, code: code) else {
                       message = "连接码生成失败"
                       return nil
                   }
@@ -2719,11 +2719,11 @@ jobs:
                   req.httpMethod = "PUT"
                   req.timeoutInterval = 20
                   for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
-                  var payload: [String: Any] = ["message": "link \(code)", "content": sealed.base64EncodedString()]
+                  var reqBody: [String: Any] = ["message": "link \(code)", "content": sealed.base64EncodedString()]
                   var existing: String? = nil
                   do { existing = try await currentSha(url: url) } catch { existing = nil }
-                  if let s = existing { payload["sha"] = s }
-                  req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+                  if let s = existing { reqBody["sha"] = s }
+                  req.httpBody = try? JSONSerialization.data(withJSONObject: reqBody)
                   do {
                       let (_, resp) = try await URLSession.shared.data(for: req)
                       let c = (resp as? HTTPURLResponse)?.statusCode ?? 0
