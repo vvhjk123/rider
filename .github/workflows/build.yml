@@ -4992,8 +4992,6 @@ jobs:
               @State private var minuteText: String = ""
               @State private var orderText: String = ""
               @State private var earnedText: String = ""
-              @State private var bulkOrders: String = ""
-              @State private var bulkEarned: String = ""
 
               private var totalMinutes: Int {
                   let h = Int(hourText) ?? 0
@@ -5172,6 +5170,8 @@ jobs:
               @State private var mins: [String: String] = [:]
               @State private var orders: [String: String] = [:]
               @State private var earnedText: String = ""
+              @State private var bulkOrders: String = ""
+              @State private var bulkEarned: String = ""
 
               private var totalMinutes: Int {
                   shifts.shifts.reduce(0) { acc, s in
@@ -5350,7 +5350,8 @@ jobs:
                   }
                   let e = bulkEarned.filter { $0.isNumber || $0 == "." }
                   if !e.isEmpty { earnedText = e }
-                  hideKeyboard()
+                  UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                  to: nil, from: nil, for: nil)
               }
 
               private func fill() {
