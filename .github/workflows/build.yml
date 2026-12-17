@@ -2739,6 +2739,83 @@ jobs:
                   }
               }
 
+              // MARK: - 用 GitHub 账号登录（设备码）：不用手抄 token，一次登录永久可用
+
+              @Published var deviceCode: String = ""
+              private var pendingDevice: String = ""
+              private var pollInterval: Int = 5
+
+              /// 第一步：要一个 8 位码
+              @MainActor
+              func startDeviceLogin() async -> Bool {
+                  guard let url = URL(string: "https://github.com/login/device/code") else { return false }
+                  var req = URLRequest(url: url)
+                  req.httpMethod = "POST"
+                  req.timeoutInterval = 25
+                  req.setValue("application/json", forHTTPHeaderField: "Accept")
+                  req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                  req.httpBody = "client_id=\(BuiltIn.oauthClientId)&scope=repo".data(using: .utf8)
+                  do {
+                      let (data, _) = try await URLSession.shared.data(for: req)
+                      guard let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                            let uc = d["user_code"] as? String,
+                            let dc = d["device_code"] as? String else {
+                          message = "拿不到登录码，检查网络再点一次"
+                          return false
+                      }
+                      deviceCode = uc
+                      pendingDevice = dc
+                      pollInterval = max(5, (d["interval"] as? Int) ?? 5)
+                      return true
+                  } catch {
+                      message = "拿不到登录码：" + SyncRemote.human(error)
+                      return false
+                  }
+              }
+
+              /// 第二步：一边等他在浏览器里点授权，一边问 GitHub 好了没
+              @MainActor
+              func pollDeviceLogin() async -> Bool {
+                  guard !pendingDevice.isEmpty else { return false }
+                  let deadline = Date().addingTimeInterval(600)
+                  while Date() < deadline && !pendingDevice.isEmpty {
+                      try? await Task.sleep(nanoseconds: UInt64(pollInterval) * 1_000_000_000)
+                      guard let url = URL(string: "https://github.com/login/oauth/access_token") else { return false }
+                      var req = URLRequest(url: url)
+                      req.httpMethod = "POST"
+                      req.timeoutInterval = 25
+                      req.setValue("application/json", forHTTPHeaderField: "Accept")
+                      req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+                      req.httpBody = ("client_id=\(BuiltIn.oauthClientId)"
+                          + "&device_code=\(pendingDevice)"
+                          + "&grant_type=urn:ietf:params:oauth:grant-type:device_code").data(using: .utf8)
+                      guard let (data, _) = try? await URLSession.shared.data(for: req),
+                            let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                      if let t = d["access_token"] as? String, !t.isEmpty {
+                          token = t
+                          deviceCode = ""
+                          pendingDevice = ""
+                          message = "登录成功，可以直接用站长功能了"
+                          return true
+                      }
+                      if let e = d["error"] as? String, e != "authorization_pending", e != "slow_down" {
+                          if e == "expired_token" { message = "这个码过期了，重新点一次登录" }
+                          else if e == "access_denied" { message = "你在浏览器里点了取消" }
+                          else { message = "登录没成功：" + e }
+                          deviceCode = ""
+                          pendingDevice = ""
+                          return false
+                      }
+                  }
+                  return false
+              }
+
+              @MainActor
+              func cancelDeviceLogin() {
+                  pendingDevice = ""
+                  deviceCode = ""
+              }
+
               /// 反过来：骑士端也能用连接码恢复（换机、重装）
               @MainActor
               func applyShortCode(_ code: String) async -> String {
@@ -5883,12 +5960,14 @@ jobs:
           struct ChatView: View {
               @Environment(\.dismiss) private var dismiss
               @ObservedObject private var chat = ChatStore.shared
+              @ObservedObject private var sync = SyncRemote.shared
               @State private var input = ""
               @State private var timer: Timer?
               @State private var linkCode = ""
               @State private var making = false
               @State private var showCode = false
               @State private var linkError = ""
+              @State private var showLogin = false
 
               private var hhmm: DateFormatter {
                   let f = DateFormatter()
@@ -5944,6 +6023,27 @@ jobs:
                           }
                           .buttonStyle(.plain)
                           .padding(.leading, 8)
+
+                          if sync.token.isEmpty {
+                              Button {
+                                  showLogin = true
+                              } label: {
+                                  HStack(spacing: 4) {
+                                      Image(systemName: "person.badge.key.fill")
+                                          .font(.system(size: 10, weight: .bold))
+                                      Text("登录")
+                                          .font(.system(size: 11.5, weight: .bold))
+                                  }
+                                  .foregroundStyle(didaInk)
+                                  .padding(.horizontal, 10)
+                                  .padding(.vertical, 8)
+                                  .background(Color.white, in: Capsule())
+                                  .overlay(Capsule().stroke(didaInk.opacity(0.15), lineWidth: 1))
+                                  .contentShape(Capsule())
+                              }
+                              .buttonStyle(.plain)
+                              .padding(.leading, 6)
+                          }
                           Button("关闭") { dismiss() }
                               .font(.system(size: 14, weight: .semibold))
                               .foregroundStyle(Color(white: 0.45))
@@ -6029,9 +6129,18 @@ jobs:
                       get: { !linkError.isEmpty },
                       set: { if !$0 { linkError = "" } }
                   )) {
+                      if linkError.contains("token") {
+                          Button("用 GitHub 登录") {
+                              linkError = ""
+                              showLogin = true
+                          }
+                      }
                       Button("知道了", role: .cancel) { linkError = "" }
                   } message: {
                       Text(linkError)
+                  }
+                  .sheet(isPresented: $showLogin) {
+                      DeviceLoginSheet(sync: sync)
                   }
                   .sheet(isPresented: $showCode) {
                       VStack(spacing: 16) {
@@ -6116,6 +6225,131 @@ jobs:
                   .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
               }
           }
+
+          // MARK: - 用 GitHub 账号登录（设备码）
+
+          struct DeviceLoginSheet: View {
+              @ObservedObject var sync: SyncRemote
+              @Environment(\.dismiss) private var dismiss
+              @State private var phase = 0          // 0 拿码中 1 等授权 2 好了
+              @State private var errMsg = ""
+              @State private var task: Task<Void, Never>?
+
+              var body: some View {
+                  VStack(spacing: 14) {
+                      Text("用 GitHub 账号登录")
+                          .font(.system(size: 17, weight: .black))
+                          .foregroundStyle(didaInk)
+
+                      if phase == 2 {
+                          Image(systemName: "checkmark.circle.fill")
+                              .font(.system(size: 44))
+                              .foregroundStyle(Color(red: 0.2, green: 0.72, blue: 0.45))
+                          Text("登录好了，聊天、连接码都能用")
+                              .font(.system(size: 13, weight: .bold))
+                              .foregroundStyle(didaInk)
+                          Button { dismiss() } label: {
+                              Text("开始用")
+                                  .font(.system(size: 15, weight: .bold))
+                                  .foregroundStyle(didaInk)
+                                  .frame(maxWidth: .infinity)
+                                  .padding(.vertical, 13)
+                                  .background(didaYellow, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                          }
+                          .buttonStyle(.plain)
+                      } else if phase == 1 {
+                          Text("浏览器里打开下面的网址，把这个码填进去")
+                              .font(.system(size: 12))
+                              .foregroundStyle(Color(white: 0.45))
+                              .multilineTextAlignment(.center)
+                          Text(sync.deviceCode.isEmpty ? "————" : sync.deviceCode)
+                              .font(.system(size: 34, weight: .black, design: .monospaced))
+                              .tracking(4)
+                              .foregroundStyle(didaInk)
+                              .padding(.vertical, 16)
+                              .frame(maxWidth: .infinity)
+                              .background(didaYellow.opacity(0.35), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                          HStack(spacing: 10) {
+                              Button {
+                                  UIPasteboard.general.string = sync.deviceCode
+                              } label: {
+                                  Text("复制码")
+                                      .font(.system(size: 14, weight: .bold))
+                                      .foregroundStyle(didaInk)
+                                      .frame(maxWidth: .infinity)
+                                      .padding(.vertical, 12)
+                                      .background(Color(white: 0.94), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                              }
+                              .buttonStyle(.plain)
+                              Button {
+                                  if let u = URL(string: "https://github.com/login/device") {
+                                      UIApplication.shared.open(u)
+                                  }
+                              } label: {
+                                  Text("打开 GitHub")
+                                      .font(.system(size: 14, weight: .bold))
+                                      .foregroundStyle(didaInk)
+                                      .frame(maxWidth: .infinity)
+                                      .padding(.vertical, 12)
+                                      .background(didaYellow, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                              }
+                              .buttonStyle(.plain)
+                          }
+                          HStack(spacing: 7) {
+                              ProgressView().scaleEffect(0.7)
+                              Text("等你授权，好了这里会自动跳过去")
+                                  .font(.system(size: 11))
+                                  .foregroundStyle(Color(white: 0.5))
+                          }
+                          .padding(.top, 4)
+                          Button {
+                              sync.cancelDeviceLogin()
+                              dismiss()
+                          } label: {
+                              Text("算了")
+                                  .font(.system(size: 13, weight: .bold))
+                                  .foregroundStyle(Color(white: 0.45))
+                          }
+                          .buttonStyle(.plain)
+                      } else {
+                          ProgressView()
+                          Text("正在取码…")
+                              .font(.system(size: 12))
+                              .foregroundStyle(Color(white: 0.45))
+                      }
+
+                      if !errMsg.isEmpty {
+                          Text(errMsg)
+                              .font(.system(size: 11.5, weight: .semibold))
+                              .foregroundStyle(Color(red: 0.75, green: 0.2, blue: 0.15))
+                              .multilineTextAlignment(.center)
+                      }
+                  }
+                  .padding(22)
+                  .presentationDetents([.height(phase == 1 ? 400 : 300)])
+                  .onAppear { start() }
+                  .onDisappear { task?.cancel() }
+              }
+
+              private func start() {
+                  task?.cancel()
+                  task = Task {
+                      let ok = await sync.startDeviceLogin()
+                      if !ok {
+                          errMsg = sync.message.isEmpty ? "网络不通，再试一次" : sync.message
+                          phase = 0
+                          return
+                      }
+                      phase = 1
+                      let done = await sync.pollDeviceLogin()
+                      if done {
+                          phase = 2
+                      } else if !sync.deviceCode.isEmpty || sync.message.contains("登录") {
+                          errMsg = sync.message
+                      }
+                  }
+              }
+          }
           SWIFT_Y
           mkdir -p $(dirname App/BuiltIn.swift)
           cat > App/BuiltIn.swift <<'SWIFT_Z'
@@ -6132,6 +6366,9 @@ jobs:
 
               /// 构建时 GitHub Actions 会把这一串换成仓库 Secret 的值；本地/未设置时保持占位符
               static let tokenLiteral = "__DIDA_TOKEN__"
+
+              /// 我们自己注册的 OAuth App（已开 device flow），用它登录能直接拿到 token
+              static let oauthClientId = "Ov23li5sds2ii1m5fIe2"
 
               /// 真正可用的内置 token（占位符没被替换就是空）
               static var token: String {
@@ -6424,7 +6661,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v12.6 · 连接码修复")
+                          Text("v12.7 · 一键登录")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
