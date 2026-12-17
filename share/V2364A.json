@@ -1,11 +1,11 @@
 {
   "name": "V2364A",
   "role": "android",
-  "lat": 0,
-  "lon": 0,
-  "acc": 0,
+  "lat": 36.123226,
+  "lon": 103.698825,
+  "acc": 30,
   "place": "",
-  "updatedAt": 1797530741893,
+  "updatedAt": 1797530824091,
   "using": true,
   "currentApp": "",
   "events": []
