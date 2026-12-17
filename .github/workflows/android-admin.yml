@@ -64,8 +64,8 @@ jobs:
                   applicationId "com.example.didaadmin"
                   minSdk 24
                   targetSdk 34
-                  versionCode 18
-                  versionName "2.7"
+                  versionCode 19
+                  versionName "2.8"
               }
 
               buildTypes {
@@ -729,15 +729,25 @@ jobs:
                   if (code.length != 6) return@withContext "连接码是 6 位字母数字"
                   val digest = MessageDigest.getInstance("SHA-256").digest(code.toByteArray(Charsets.UTF_8))
                   val hex = digest.joinToString("") { "%02x".format(it) }.take(16)
-                  val text = try {
-                      val c = http("https://raw.githubusercontent.com/$repo/main/link/$hex.json")
-                      if (c.responseCode != 200) return@withContext "这个连接码找不到，让骑士端重新生成一个"
-                      body(c)
-                  } catch (e: Exception) {
-                      return@withContext "网络不通，再试一次"
+                  // 读连接码：国内直连 raw 很慢，先走 CDN，再退回 raw 和 api
+                  var text: String? = null
+                  val urls = listOf(
+                      "https://cdn.jsdelivr.net/gh/$repo@main/link/$hex.json",
+                      "https://raw.githubusercontent.com/$repo/main/link/$hex.json"
+                  )
+                  for (u in urls) {
+                      try {
+                          val c = http(u)
+                          if (c.responseCode == 200) {
+                              val t = body(c)
+                              if (t.trimStart().startsWith("{")) { text = t; break }
+                          }
+                      } catch (_: Exception) {
+                      }
                   }
+                  val text2 = text ?: return@withContext "这个连接码找不到，或者网络不通。让骑士端重新生成一个"
                   try {
-                      val o = JSONObject(text)
+                      val o = JSONObject(text2)
                       val iv = Base64.decode(o.getString("n"), Base64.DEFAULT)
                       val ct = Base64.decode(o.getString("c"), Base64.DEFAULT)
                       val tag = Base64.decode(o.getString("t"), Base64.DEFAULT)
@@ -2273,7 +2283,11 @@ jobs:
                       busy = true
                       msg = ""
                       scope.launch {
-                          val r = Api.applyShortCode(code)
+                          val r = try {
+                              kotlinx.coroutines.withTimeout(25000) { Api.applyShortCode(code) }
+                          } catch (e: Exception) {
+                              "超时了，检查网络再试一次"
+                          }
                           msg = if (r.isEmpty()) "连上了，聊天和已读都能用" else r
                           busy = false
                           if (r.isEmpty() || r.startsWith("连上")) onSaved()

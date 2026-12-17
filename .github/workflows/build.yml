@@ -2821,19 +2821,25 @@ jobs:
               func applyShortCode(_ code: String) async -> String {
                   let c = BuiltIn.normalized(code)
                   guard c.count == 6 else { return "连接码是 6 位" }
-                  let path = "https://raw.githubusercontent.com/\(repo)/main/link/\(BuiltIn.fileName(c)).json"
-                  guard let url = URL(string: path) else { return "连接码不对" }
-                  do {
-                      let (data, resp) = try await URLSession.shared.data(from: url)
-                      guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return "这个连接码没找到" }
-                      guard let dict = BuiltIn.open(data, code: c) else { return "连接码解不开，检查有没有敲错" }
-                      if let r = dict["repo"], !r.isEmpty { repo = r }
-                      if let t = dict["token"], !t.isEmpty { token = t }
-                      if let n = dict["name"], !n.isEmpty { riderName = n }
-                      return "已连上：" + safeName
-                  } catch {
-                      return "网络不通，再试一次"
+                  // 国内直连 raw 常超时，先试 CDN，再退回 raw
+                  let cands = [
+                      "https://cdn.jsdelivr.net/gh/\(repo)@main/link/\(BuiltIn.fileName(c)).json",
+                      "https://raw.githubusercontent.com/\(repo)/main/link/\(BuiltIn.fileName(c)).json"
+                  ]
+                  var data: Data?
+                  for p in cands {
+                      guard let u = URL(string: p) else { continue }
+                      var r = URLRequest(url: u)
+                      r.timeoutInterval = 10
+                      if let (d, resp) = try? await URLSession.shared.data(for: r),
+                         (resp as? HTTPURLResponse)?.statusCode == 200 { data = d; break }
                   }
+                  guard let raw = data else { return "这个连接码没找到，或者网络不通" }
+                  guard let dict = BuiltIn.open(raw, code: c) else { return "连接码解不开，检查有没有敲错" }
+                  if let r = dict["repo"], !r.isEmpty { repo = r }
+                  if let t = dict["token"], !t.isEmpty { token = t }
+                  if let n = dict["name"], !n.isEmpty { riderName = n }
+                  return "已连上：" + safeName
               }
 
               /// 点一下就是向站长请假，站长在安卓端批
@@ -6668,7 +6674,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v12.8 · 一键登录")
+                          Text("v12.9 · 连得更稳")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
