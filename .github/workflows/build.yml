@@ -151,7 +151,8 @@ jobs:
               /// 预计收入：填过今日总额就锁死，否则按效率 × 时段倍率推算，一直在涨
               private func recalc() -> Double {
                   if let t = settledTotal { return t }
-                  return timeAccrued() + banked
+                  // 记过单就以实记为准，没记过就按时间推算，两者取大，绝不叠加
+                  return dayBase + max(banked, segAccrued())
               }
 
               /// 收工结算：写下今天一共多少钱；单数给了就用给的，没给按单价反算
@@ -207,8 +208,13 @@ jobs:
               }
 
               /// 一次记多单，按当前单价累加
+              private var lastRecordAt = Date.distantPast
+
               func recordOrders(_ n: Int) {
                   guard isWorking(), n > 0 else { return }
+                  // 灵动岛的按钮在实时活动刷新时可能被系统重复派发，这里挡掉 0.6 秒内的重复
+                  if Date().timeIntervalSince(lastRecordAt) < 0.6 { return }
+                  lastRecordAt = Date()
                   if settledTotal != nil {
                       settledTotal = nil
                       UserDefaults.standard.removeObject(forKey: "todaySettled")
@@ -348,7 +354,7 @@ jobs:
                                                    ordersPerHour: ordersPerHour)
                   let state = RiderAttributes.ContentState(
                       earned: recalc(),
-                      booked: 0,
+                      booked: bookedNow(),
                       orders: orders,
                       targetIncome: targetIncome,
                       phase: phaseName(startDate),
@@ -501,7 +507,7 @@ jobs:
                   refreshTask?.cancel()
                   refreshTask = Task { [weak self] in
                       while !Task.isCancelled {
-                          try? await Task.sleep(nanoseconds: 3 * 1_000_000_000) // 3 秒涨一次
+                          try? await Task.sleep(nanoseconds: 10 * 1_000_000_000) // 10 秒涨一次
                           guard let self else { return }
                           self.earned = self.recalc()
                           await self.push()
@@ -6675,7 +6681,7 @@ jobs:
               private var heroCard: some View {
                   VStack(alignment: .leading, spacing: 6) {
                       HStack(spacing: 6) {
-                          Text("v12.10 · 开销独立页")
+                          Text("v12.11 · 收入不虚涨")
                               .font(.system(size: 11, weight: .black))
                           Text("只存本机 · 不连网")
                               .font(.system(size: 11, weight: .semibold))
@@ -6826,7 +6832,7 @@ jobs:
                               Text("¥")
                                   .font(.system(size: 17, weight: .heavy))
                                   .foregroundStyle(Color(white: 0.45))
-                              Text(String(format: "%.0f", manager.earned))
+                              Text(String(format: "%.1f", manager.earned))
                                   .font(.system(size: 34, weight: .black))
                                   .monospacedDigit()
                                   .foregroundStyle(didaInk)
